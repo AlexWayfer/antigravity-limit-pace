@@ -1,0 +1,111 @@
+export const DEFAULT_COMPACT_K = 250;
+
+/**
+ * Infer a model's maximum context window in tokens from its identifier.
+ */
+export function inferModelContextLimit(model) {
+  const id = String(model ?? '').toLowerCase();
+  if (/gemini|orchestrator/.test(id)) return 1_000_000;
+  if (/claude/.test(id)) return 200_000;
+  return 200_000;
+}
+
+/**
+ * Return a short family label for a model identifier.
+ */
+export function modelFamilyLabel(model) {
+  const id = String(model ?? '').toLowerCase();
+  if (/gemini|orchestrator/.test(id)) return 'Gemini';
+  if (/claude/.test(id)) return 'Claude';
+  return model ? String(model) : 'Model';
+}
+
+/**
+ * Format a token count concisely (e.g. 44.2K, 250K, 1M).
+ */
+export function formatTokens(n) {
+  const val = Math.max(0, Math.round(Number(n) || 0));
+  if (val >= 1_000_000) {
+    const m = val / 1_000_000;
+    return `${Number.isInteger(m) || val % 1_000_000 === 0 ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (val >= 1_000) {
+    const k = val / 1_000;
+    const str = val >= 100_000 ? Math.round(k).toString() : k.toFixed(1).replace(/\.0$/, '');
+    return `${str}K`;
+  }
+  return String(val);
+}
+
+/**
+ * Extract the latest PLANNER_RESPONSE token usage from transcript.jsonl text.
+ */
+export function parseTranscriptContext(jsonlText) {
+  if (typeof jsonlText !== 'string' || !jsonlText) return null;
+  const lines = jsonlText.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const hasTokens =
+      typeof entry?.input_tokens === 'number' || typeof entry?.cache_read_tokens === 'number';
+    if (entry?.type !== 'PLANNER_RESPONSE' && !hasTokens) continue;
+    if (!hasTokens) continue;
+
+    const inputTokens = Math.max(0, Number(entry.input_tokens) || 0);
+    const cacheReadTokens = Math.max(0, Number(entry.cache_read_tokens) || 0);
+    const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
+    const currentTokens = inputTokens + cacheReadTokens + outputTokens;
+    const model = entry.model ? String(entry.model) : null;
+    const maxTokens = inferModelContextLimit(model);
+
+    return {
+      model,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      currentTokens,
+      maxTokens,
+      updatedAt: entry.created_at || null,
+    };
+  }
+  return null;
+}
+
+/**
+ * Compute fill percentages, optional compaction tick position, and status level.
+ */
+export function measureContext(ctx, compactThresholdK = DEFAULT_COMPACT_K) {
+  const currentTokens = Math.max(0, Number(ctx?.currentTokens) || 0);
+  const maxTokens = Math.max(1, Number(ctx?.maxTokens) || inferModelContextLimit(ctx?.model));
+  const rawCompactK = Number(compactThresholdK);
+  const compactTokens =
+    Number.isFinite(rawCompactK) && rawCompactK > 0 ? Math.round(rawCompactK * 1000) : 0;
+
+  const usedPct = Math.min(100, Math.max(0, (currentTokens / maxTokens) * 100));
+  const compactPct =
+    compactTokens > 0 && compactTokens < maxTokens ? (compactTokens / maxTokens) * 100 : null;
+
+  const ceiling = compactTokens > 0 ? Math.min(compactTokens, maxTokens) : maxTokens;
+  const ratio = currentTokens / ceiling;
+  const level = ratio >= 1 ? 'ahead' : ratio >= 0.8 ? 'close' : 'behind';
+
+  return {
+    model: ctx?.model ?? null,
+    familyLabel: modelFamilyLabel(ctx?.model),
+    currentTokens,
+    maxTokens,
+    compactTokens,
+    usedPct,
+    usedRounded: Math.round(usedPct),
+    compactPct,
+    compactRatioPct: compactTokens > 0 ? Math.round((currentTokens / compactTokens) * 100) : null,
+    level,
+    conversationId: ctx?.conversationId ?? null,
+  };
+}

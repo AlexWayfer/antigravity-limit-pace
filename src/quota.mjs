@@ -16,6 +16,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   indicator: 'Bar',
   showForecast: true,
   showReset: true,
+  showContext: true,
+  contextCompactK: 250,
 });
 
 function toChoice(value, allowed, fallback) {
@@ -25,6 +27,11 @@ function toChoice(value, allowed, fallback) {
 function toThreshold(value) {
   const n = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+}
+
+function toCompactK(value) {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? Math.min(1000, Math.max(0, Math.round(n))) : DEFAULT_SETTINGS.contextCompactK;
 }
 
 export function normalizeSettings(raw = {}) {
@@ -37,6 +44,8 @@ export function normalizeSettings(raw = {}) {
     indicator: toChoice(src.indicator, INDICATORS, DEFAULT_SETTINGS.indicator),
     showForecast: typeof src.showForecast === 'boolean' ? src.showForecast : DEFAULT_SETTINGS.showForecast,
     showReset: typeof src.showReset === 'boolean' ? src.showReset : DEFAULT_SETTINGS.showReset,
+    showContext: typeof src.showContext === 'boolean' ? src.showContext : DEFAULT_SETTINGS.showContext,
+    contextCompactK: toCompactK(src.contextCompactK ?? DEFAULT_SETTINGS.contextCompactK),
   };
 }
 
@@ -239,7 +248,7 @@ export function measurePool(pool, now = Date.now(), threshold = 0) {
   const level =
     used <= 0
       ? 'behind'
-      : diff > 0
+      : diff > margin
         ? 'ahead'
         : diff >= -margin
           ? 'close'

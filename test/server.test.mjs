@@ -284,3 +284,80 @@ test('offline fallback resets expired 5h pool to 0% instead of dropping it, and 
     await rm(otherCwd, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('includes active conversation context in snapshot and persists context settings', async () => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const fixtureJson = await readFile(REAL_FIXTURE, 'utf8');
+  const summaryJson = await readFile(SUMMARY_FIXTURE, 'utf8');
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'limit-pace-ctx-'));
+  const tmpData = join(tmpRoot, 'data');
+  const tmpBrain = join(tmpRoot, 'brain');
+  const convId = 'conv-ctx-1';
+
+  await mkdir(join(tmpBrain, convId, '.system_generated', 'logs'), { recursive: true });
+  await writeFile(
+    join(tmpBrain, convId, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-hydrogen-medium',
+      input_tokens: 4000,
+      cache_read_tokens: 40000,
+      output_tokens: 500,
+    }) + '\n',
+    'utf8',
+  );
+
+  const mockLs = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.headers['x-codeium-csrf-token'] === 'test-csrf') {
+      if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(fixtureJson);
+        return;
+      }
+      if (req.url === '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(summaryJson);
+        return;
+      }
+    }
+    res.writeHead(403);
+    res.end('forbidden');
+  });
+
+  await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLs.address();
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(ROOT, 'dist', 'server.mjs')],
+    env: {
+      ...process.env,
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+      ANTIGRAVITY_BRAIN_DIR: tmpBrain,
+      ANTIGRAVITY_CONVERSATION_ID: convId,
+      PLUGIN_ROOT: ROOT,
+      PLUGIN_DATA: tmpData,
+    },
+  });
+
+  const client = new Client({ name: 'test-host-ctx', version: '1.0.0' });
+  try {
+    await client.connect(transport);
+    const res = await client.callTool({ name: 'open_limit_pace', arguments: {} });
+    assert.equal(res.structuredContent?.context?.currentTokens, 44500);
+    assert.equal(res.structuredContent?.context?.maxTokens, 1_000_000);
+    assert.match(res.content?.[0]?.text || '', /Context \(Gemini\): 44\.5K \/ 1M/);
+
+    const saved = await client.callTool({
+      name: 'save_settings',
+      arguments: { showContext: false, contextCompactK: 300 },
+    });
+    assert.equal(saved.structuredContent?.settings?.showContext, false);
+    assert.equal(saved.structuredContent?.settings?.contextCompactK, 300);
+  } finally {
+    await client.close().catch(() => {});
+    mockLs.close();
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

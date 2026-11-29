@@ -7254,9 +7254,9 @@ var require_dist = __commonJS({
 // src/server.mjs
 import http from "node:http";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { mkdir, readFile as readFile2, rename, writeFile } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import { dirname, join as join2 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // node_modules/zod/v3/external.js
@@ -21584,7 +21584,9 @@ var DEFAULT_SETTINGS = Object.freeze({
   figures: "Used / pace",
   indicator: "Bar",
   showForecast: true,
-  showReset: true
+  showReset: true,
+  showContext: true,
+  contextCompactK: 250
 });
 function toChoice(value, allowed, fallback) {
   return typeof value === "string" && allowed.includes(value) ? value : fallback;
@@ -21592,6 +21594,10 @@ function toChoice(value, allowed, fallback) {
 function toThreshold(value) {
   const n = typeof value === "number" ? value : Number(value);
   return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+}
+function toCompactK(value) {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? Math.min(1e3, Math.max(0, Math.round(n))) : DEFAULT_SETTINGS.contextCompactK;
 }
 function normalizeSettings(raw = {}) {
   const src = raw && typeof raw === "object" ? raw : {};
@@ -21602,7 +21608,9 @@ function normalizeSettings(raw = {}) {
     figures: toChoice(src.figures, FIGURES_MODES, DEFAULT_SETTINGS.figures),
     indicator: toChoice(src.indicator, INDICATORS, DEFAULT_SETTINGS.indicator),
     showForecast: typeof src.showForecast === "boolean" ? src.showForecast : DEFAULT_SETTINGS.showForecast,
-    showReset: typeof src.showReset === "boolean" ? src.showReset : DEFAULT_SETTINGS.showReset
+    showReset: typeof src.showReset === "boolean" ? src.showReset : DEFAULT_SETTINGS.showReset,
+    showContext: typeof src.showContext === "boolean" ? src.showContext : DEFAULT_SETTINGS.showContext,
+    contextCompactK: toCompactK(src.contextCompactK ?? DEFAULT_SETTINGS.contextCompactK)
   };
 }
 function formatLeft(ms) {
@@ -21759,7 +21767,7 @@ function measurePool(pool, now = Date.now(), threshold = 0) {
   const elapsedRounded = Math.round(elapsed);
   const diff = usedRounded - elapsedRounded;
   const margin = toThreshold(threshold);
-  const level = used <= 0 ? "behind" : diff > 0 ? "ahead" : diff >= -margin ? "close" : "behind";
+  const level = used <= 0 ? "behind" : diff > margin ? "ahead" : diff >= -margin ? "close" : "behind";
   let forecast = null;
   if (hasReset && rawLeftMs > 0 && elapsed >= 2) {
     if (used <= 0) {
@@ -21833,14 +21841,177 @@ function filterPools(measuredList, settings = DEFAULT_SETTINGS) {
   });
 }
 
+// src/context.mjs
+import { open, readdir, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+// src/context-metrics.mjs
+var DEFAULT_COMPACT_K = 250;
+function inferModelContextLimit(model) {
+  const id = String(model ?? "").toLowerCase();
+  if (/gemini|orchestrator/.test(id)) return 1e6;
+  if (/claude/.test(id)) return 2e5;
+  return 2e5;
+}
+function modelFamilyLabel(model) {
+  const id = String(model ?? "").toLowerCase();
+  if (/gemini|orchestrator/.test(id)) return "Gemini";
+  if (/claude/.test(id)) return "Claude";
+  return model ? String(model) : "Model";
+}
+function formatTokens(n) {
+  const val = Math.max(0, Math.round(Number(n) || 0));
+  if (val >= 1e6) {
+    const m = val / 1e6;
+    return `${Number.isInteger(m) || val % 1e6 === 0 ? m.toFixed(0) : m.toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (val >= 1e3) {
+    const k = val / 1e3;
+    const str = val >= 1e5 ? Math.round(k).toString() : k.toFixed(1).replace(/\.0$/, "");
+    return `${str}K`;
+  }
+  return String(val);
+}
+function parseTranscriptContext(jsonlText) {
+  if (typeof jsonlText !== "string" || !jsonlText) return null;
+  const lines = jsonlText.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const hasTokens = typeof entry?.input_tokens === "number" || typeof entry?.cache_read_tokens === "number";
+    if (entry?.type !== "PLANNER_RESPONSE" && !hasTokens) continue;
+    if (!hasTokens) continue;
+    const inputTokens = Math.max(0, Number(entry.input_tokens) || 0);
+    const cacheReadTokens = Math.max(0, Number(entry.cache_read_tokens) || 0);
+    const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
+    const currentTokens = inputTokens + cacheReadTokens + outputTokens;
+    const model = entry.model ? String(entry.model) : null;
+    const maxTokens = inferModelContextLimit(model);
+    return {
+      model,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      currentTokens,
+      maxTokens,
+      updatedAt: entry.created_at || null
+    };
+  }
+  return null;
+}
+function measureContext(ctx, compactThresholdK = DEFAULT_COMPACT_K) {
+  const currentTokens = Math.max(0, Number(ctx?.currentTokens) || 0);
+  const maxTokens = Math.max(1, Number(ctx?.maxTokens) || inferModelContextLimit(ctx?.model));
+  const rawCompactK = Number(compactThresholdK);
+  const compactTokens = Number.isFinite(rawCompactK) && rawCompactK > 0 ? Math.round(rawCompactK * 1e3) : 0;
+  const usedPct = Math.min(100, Math.max(0, currentTokens / maxTokens * 100));
+  const compactPct = compactTokens > 0 && compactTokens < maxTokens ? compactTokens / maxTokens * 100 : null;
+  const ceiling = compactTokens > 0 ? Math.min(compactTokens, maxTokens) : maxTokens;
+  const ratio = currentTokens / ceiling;
+  const level = ratio >= 1 ? "ahead" : ratio >= 0.8 ? "close" : "behind";
+  return {
+    model: ctx?.model ?? null,
+    familyLabel: modelFamilyLabel(ctx?.model),
+    currentTokens,
+    maxTokens,
+    compactTokens,
+    usedPct,
+    usedRounded: Math.round(usedPct),
+    compactPct,
+    compactRatioPct: compactTokens > 0 ? Math.round(currentTokens / compactTokens * 100) : null,
+    level,
+    conversationId: ctx?.conversationId ?? null
+  };
+}
+
+// src/context.mjs
+var TAIL_BYTES = 512 * 1024;
+async function readTranscriptTail(filePath) {
+  const info = await stat(filePath);
+  if (info.size <= TAIL_BYTES) {
+    return readFile(filePath, "utf8");
+  }
+  const fh = await open(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(TAIL_BYTES);
+    const { bytesRead } = await fh.read(buf, 0, TAIL_BYTES, info.size - TAIL_BYTES);
+    const chunk = buf.subarray(0, bytesRead).toString("utf8");
+    const firstNewline = chunk.indexOf("\n");
+    return firstNewline >= 0 ? chunk.slice(firstNewline + 1) : chunk;
+  } finally {
+    await fh.close();
+  }
+}
+async function findNewestTranscript(brainDir) {
+  let entries;
+  try {
+    entries = await readdir(brainDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  let best = null;
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const candidate = join(brainDir, ent.name, ".system_generated", "logs", "transcript.jsonl");
+    try {
+      const st = await stat(candidate);
+      if (!best || st.mtimeMs > best.mtimeMs) {
+        best = { conversationId: ent.name, filePath: candidate, mtimeMs: st.mtimeMs };
+      }
+    } catch {
+    }
+  }
+  return best;
+}
+async function readConversationContext({
+  brainDir = process.env.ANTIGRAVITY_BRAIN_DIR || join(homedir(), ".gemini", "antigravity", "brain"),
+  conversationId = ""
+} = {}) {
+  let targetId = conversationId ? String(conversationId).trim() : "";
+  let filePath = targetId ? join(brainDir, targetId, ".system_generated", "logs", "transcript.jsonl") : "";
+  if (filePath) {
+    try {
+      await stat(filePath);
+    } catch {
+      filePath = "";
+      targetId = "";
+    }
+  }
+  if (!filePath) {
+    const newest = await findNewestTranscript(brainDir);
+    if (!newest) return null;
+    targetId = newest.conversationId;
+    filePath = newest.filePath;
+  }
+  try {
+    let text = await readTranscriptTail(filePath);
+    let parsed = parseTranscriptContext(text);
+    if (!parsed) {
+      text = await readFile(filePath, "utf8");
+      parsed = parseTranscriptContext(text);
+    }
+    if (!parsed) return null;
+    return { ...parsed, conversationId: targetId };
+  } catch {
+    return null;
+  }
+}
+
 // src/server.mjs
 var __dirname = dirname(fileURLToPath(import.meta.url));
 var PLUGIN_ROOT = process.env.PLUGIN_ROOT || dirname(__dirname);
-var DATA_DIR = process.env.PLUGIN_DATA || join(homedir(), ".gemini", "config", "plugins", "limit-pace", ".runtime");
-var RUNTIME_CONN_FILE = join(PLUGIN_ROOT, ".runtime", "ls-conn.json");
-var SETTINGS_FILE = join(DATA_DIR, "settings.json");
-var LAST_STATUS_FILE = join(DATA_DIR, "last-status.json");
-var APP_HTML_FILE = join(__dirname, "app.html");
+var DATA_DIR = process.env.PLUGIN_DATA || join2(homedir2(), ".gemini", "config", "plugins", "limit-pace", ".runtime");
+var RUNTIME_CONN_FILE = join2(PLUGIN_ROOT, ".runtime", "ls-conn.json");
+var SETTINGS_FILE = join2(DATA_DIR, "settings.json");
+var LAST_STATUS_FILE = join2(DATA_DIR, "last-status.json");
+var APP_HTML_FILE = join2(__dirname, "app.html");
 var APP_URI = "ui://limit-pace/app.html";
 var APP_MIME = "text/html;profile=mcp-app";
 var FRESH_MS = 15e3;
@@ -21855,7 +22026,7 @@ async function writeAtomic(filePath, content) {
 }
 async function loadSettings() {
   try {
-    const raw = JSON.parse(await readFile(SETTINGS_FILE, "utf8"));
+    const raw = JSON.parse(await readFile2(SETTINGS_FILE, "utf8"));
     return normalizeSettings(raw);
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -21878,15 +22049,29 @@ async function candidateConnections() {
     list.push({ source, address, token });
   };
   pushUnique("env", process.env.ANTIGRAVITY_LS_ADDRESS, process.env.ANTIGRAVITY_CSRF_TOKEN);
-  for (const connPath of [RUNTIME_CONN_FILE, join(DATA_DIR, "ls-conn.json")]) {
+  for (const connPath of [RUNTIME_CONN_FILE, join2(DATA_DIR, "ls-conn.json")]) {
     if (!existsSync(connPath)) continue;
     try {
-      const parsed = JSON.parse(await readFile(connPath, "utf8"));
+      const parsed = JSON.parse(await readFile2(connPath, "utf8"));
       pushUnique("file", parsed?.address, parsed?.token);
     } catch {
     }
   }
   return list;
+}
+async function resolveConversationId() {
+  if (process.env.ANTIGRAVITY_CONVERSATION_ID) {
+    return process.env.ANTIGRAVITY_CONVERSATION_ID;
+  }
+  for (const connPath of [RUNTIME_CONN_FILE, join2(DATA_DIR, "ls-conn.json")]) {
+    if (!existsSync(connPath)) continue;
+    try {
+      const parsed = JSON.parse(await readFile2(connPath, "utf8"));
+      if (parsed?.conversationId) return String(parsed.conversationId);
+    } catch {
+    }
+  }
+  return "";
 }
 function postLs({ address, token }, method, payload = {}) {
   return new Promise((resolve, reject) => {
@@ -21960,7 +22145,7 @@ function normalizeFallbackPools(pools, now) {
 }
 async function loadPersistedStatus(now) {
   try {
-    const saved = JSON.parse(await readFile(LAST_STATUS_FILE, "utf8"));
+    const saved = JSON.parse(await readFile2(LAST_STATUS_FILE, "utf8"));
     if (!saved || !Array.isArray(saved.pools)) return null;
     const activePools = normalizeFallbackPools(saved.pools, now);
     if (activePools.length === 0) return null;
@@ -22021,8 +22206,9 @@ async function fetchParsedStatus(force = false) {
 async function buildSnapshot(force = false, overrideSettings = null) {
   const settings = overrideSettings ?? await loadSettings();
   const now = Date.now();
+  const contextPromise = resolveConversationId().then((conversationId) => readConversationContext({ conversationId })).catch(() => null);
   try {
-    const status = await fetchParsedStatus(force);
+    const [status, context] = await Promise.all([fetchParsedStatus(force), contextPromise]);
     const measured = status.pools.map((p) => measurePool(p, now, settings.threshold));
     return {
       ok: true,
@@ -22030,11 +22216,13 @@ async function buildSnapshot(force = false, overrideSettings = null) {
       plan: status.plan,
       pools: status.pools,
       measured,
+      context,
       settings,
       generatedAt: cachedAt || now,
       error: null
     };
   } catch (err) {
+    const context = await contextPromise;
     const fallback = cachedStatus && Array.isArray(cachedStatus.pools) && cachedStatus.pools.length > 0 ? { plan: cachedStatus.plan, pools: normalizeFallbackPools(cachedStatus.pools, now), fetchedAt: cachedAt } : await loadPersistedStatus(now);
     const pools = fallback?.pools ?? [];
     return {
@@ -22043,6 +22231,7 @@ async function buildSnapshot(force = false, overrideSettings = null) {
       plan: fallback?.plan ?? cachedStatus?.plan ?? null,
       pools,
       measured: pools.map((p) => measurePool(p, now, settings.threshold)),
+      context,
       settings,
       generatedAt: fallback?.fetchedAt || cachedAt || now,
       error: formatLsError(err)
@@ -22065,6 +22254,13 @@ function summaryText(snap) {
   if (visible.length === 0) {
     lines.push("All quota pools are currently behind an even pace.");
   }
+  if (snap.settings.showContext && snap.context) {
+    const cm = measureContext(snap.context, snap.settings.contextCompactK);
+    const compactNote = cm.compactTokens > 0 ? ` \xB7 compact ~${formatTokens(cm.compactTokens)}` : "";
+    lines.push(
+      `Context (${cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}`
+    );
+  }
   return lines.join("\n");
 }
 function toToolResult(snap) {
@@ -22076,7 +22272,7 @@ function toToolResult(snap) {
 var lastHtml = "";
 async function readAppHtml() {
   try {
-    lastHtml = await readFile(APP_HTML_FILE, "utf8");
+    lastHtml = await readFile2(APP_HTML_FILE, "utf8");
   } catch {
   }
   return lastHtml;
@@ -22167,7 +22363,9 @@ server.registerTool(
       figures: external_exports.string().optional(),
       indicator: external_exports.string().optional(),
       showForecast: external_exports.boolean().optional(),
-      showReset: external_exports.boolean().optional()
+      showReset: external_exports.boolean().optional(),
+      showContext: external_exports.boolean().optional(),
+      contextCompactK: external_exports.number().optional()
     },
     annotations: {
       readOnlyHint: false,

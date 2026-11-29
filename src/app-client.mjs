@@ -13,6 +13,7 @@ import {
   measurePool,
   normalizeSettings,
 } from './quota.mjs';
+import { formatTokens, measureContext } from './context-metrics.mjs';
 
 const POLL_MS = 60_000;
 const TICK_MS = 15_000;
@@ -46,7 +47,7 @@ function levelClass(level) {
   return 'ok';
 }
 
-function renderRingSvg(used, elapsed, level, tooltip) {
+function renderRingSvg(used, elapsed, level, tooltip, showTick = true) {
   const radius = 6;
   const circumference = 2 * Math.PI * radius;
   const clampedUsed = Math.min(100, Math.max(0, used));
@@ -64,7 +65,9 @@ function renderRingSvg(used, elapsed, level, tooltip) {
       ? `<circle class="ring-arc" cx="8" cy="8" r="${radius}" fill="none" stroke-width="2.4"` +
         ` stroke-dasharray="${arc.toFixed(2)} ${circumference.toFixed(2)}" transform="rotate(-90 8 8)"/>`
       : '') +
-    `<path class="ring-tick" d="M ${pt(radius - 2.1)} L ${pt(radius + 2.1)}" stroke-width="1.3" stroke-linecap="round"/>` +
+    (showTick
+      ? `<path class="ring-tick" d="M ${pt(radius - 2.1)} L ${pt(radius + 2.1)}" stroke-width="1.3" stroke-linecap="round"/>`
+      : '') +
     `</svg>`
   );
 }
@@ -188,6 +191,68 @@ function renderSettings() {
         <span class="setting-label">Reset time</span>
         ${segButtons('showReset', ['on', 'off'], s.showReset ? 'on' : 'off', { on: 'On', off: 'Off' })}
       </div>
+      <div class="setting-row">
+        <span class="setting-label">Context</span>
+        ${segButtons('showContext', ['on', 'off'], s.showContext ? 'on' : 'off', { on: 'On', off: 'Off' })}
+      </div>
+      <div class="setting-row">
+        <label class="setting-label" for="compact-k-input">Compact at, K</label>
+        <input id="compact-k-input" class="num-input" type="number" min="0" max="1000" step="10" value="${esc(s.contextCompactK)}"/>
+      </div>
+    </section>
+  `;
+}
+
+function renderContextSection(s) {
+  if (!s.showContext || !snapshot?.context) return '';
+  const cm = measureContext(snapshot.context, s.contextCompactK);
+  const cls = levelClass(cm.level);
+  const showBar = s.indicator === 'Bar' || s.indicator === 'Both';
+  const showRing = s.indicator === 'Ring' || s.indicator === 'Both';
+  const compactNote = cm.compactTokens > 0 ? `, compact ~${formatTokens(cm.compactTokens)}` : '';
+  const tooltip = `Context (${cm.model || cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}`;
+
+  const ringHtml = showRing
+    ? renderRingSvg(cm.usedPct, cm.compactPct ?? 0, cm.level, tooltip, cm.compactPct !== null)
+    : '';
+  const barHtml = showBar
+    ? `<div class="bar ${cls}" title="${esc(tooltip)}">` +
+      `<b class="${cm.currentTokens > 0 ? 'non-zero' : ''}" style="width:${cm.usedPct.toFixed(2)}%"></b>` +
+      (cm.compactPct !== null
+        ? `<i class="tick" style="left:${cm.compactPct.toFixed(2)}%" title="Compact threshold: ~${esc(formatTokens(cm.compactTokens))}"></i>`
+        : '') +
+      `</div>`
+    : '';
+
+  const compactHeaderHtml =
+    cm.compactTokens > 0 ? `<span class="sub">Compact ~${esc(formatTokens(cm.compactTokens))}</span>` : '';
+
+  let compactStatusHtml = '';
+  if (cm.compactRatioPct !== null) {
+    const ratioCls =
+      cm.compactRatioPct >= 100 ? 'danger' : cm.compactRatioPct >= 80 ? 'sub' : 'muted';
+    compactStatusHtml = `<span class="forecast ${ratioCls}">${cm.compactRatioPct}% of compact</span>`;
+  }
+
+  return `
+    <section class="block context-block">
+      <div class="metric">
+        <div class="row top-row">
+          <div class="pool-title">
+            ${ringHtml}
+            <span class="label">Context</span>
+            <span class="win-pill" title="${esc(cm.model || cm.familyLabel)}">${esc(cm.familyLabel)}</span>
+          </div>
+          ${compactHeaderHtml}
+        </div>
+        ${barHtml}
+        <div class="row bottom-row">
+          <div class="figures">
+            <span class="num ${cls}">${esc(formatTokens(cm.currentTokens))}</span><span class="sub"> / ${esc(formatTokens(cm.maxTokens))} · ${cm.usedRounded}%</span>
+          </div>
+          ${compactStatusHtml}
+        </div>
+      </div>
     </section>
   `;
 }
@@ -203,10 +268,11 @@ function renderMetrics() {
   const pools = Array.isArray(snapshot.pools) ? snapshot.pools : [];
   const measured = pools.map((p) => measurePool(p, now, s.threshold));
   const visible = filterPools(measured, s);
+  const contextHtml = renderContextSection(s);
 
   if (!snapshot.ok && measured.length === 0) {
     const cls = snapshot.waitingForSync ? 'notice' : 'notice danger';
-    metricsEl.innerHTML = `<section class="block"><div class="${cls}">${esc(snapshot.error || 'Quota unavailable')}</div></section>`;
+    metricsEl.innerHTML = `<section class="block"><div class="${cls}">${esc(snapshot.error || 'Quota unavailable')}</div></section>${contextHtml}`;
     return;
   }
 
@@ -221,6 +287,7 @@ function renderMetrics() {
         ${errorBanner}
         <div class="notice">All quota pools are behind an even pace.</div>
       </section>
+      ${contextHtml}
     `;
     return;
   }
@@ -263,7 +330,7 @@ function renderMetrics() {
     })
     .join('');
 
-  metricsEl.innerHTML = `<section class="block">${errorBanner}${cards}</section>`;
+  metricsEl.innerHTML = `<section class="block">${errorBanner}${cards}</section>${contextHtml}`;
 }
 
 function renderAll(includeSettings = false) {
@@ -338,7 +405,7 @@ document.addEventListener('click', (e) => {
     e.preventDefault();
     const field = segBtn.dataset.setting;
     const rawVal = segBtn.dataset.value;
-    if (field === 'showForecast' || field === 'showReset') {
+    if (field === 'showForecast' || field === 'showReset' || field === 'showContext') {
       void updateSetting({ [field]: rawVal === 'on' });
     } else {
       void updateSetting({ [field]: rawVal });
@@ -347,11 +414,17 @@ document.addEventListener('click', (e) => {
 });
 
 settingsEl.addEventListener('change', (e) => {
-  if (e.target && e.target.id === 'threshold-input') {
+  if (!e.target) return;
+  if (e.target.id === 'threshold-input') {
     const num = Number(String(e.target.value).trim().replace(',', '.'));
     const clamped = Number.isFinite(num) ? Math.min(100, Math.max(0, Math.round(num))) : 0;
     e.target.value = String(clamped);
     void updateSetting({ threshold: clamped });
+  } else if (e.target.id === 'compact-k-input') {
+    const num = Number(String(e.target.value).trim().replace(',', '.'));
+    const clamped = Number.isFinite(num) ? Math.min(1000, Math.max(0, Math.round(num))) : 250;
+    e.target.value = String(clamped);
+    void updateSetting({ contextCompactK: clamped });
   }
 });
 

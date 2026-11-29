@@ -16,6 +16,7 @@ import {
   parseQuotaSummary,
   parseUserStatus,
 } from './quota.mjs';
+import { formatTokens, measureContext, readConversationContext } from './context.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = process.env.PLUGIN_ROOT || dirname(__dirname);
@@ -79,6 +80,22 @@ async function candidateConnections() {
     }
   }
   return list;
+}
+
+async function resolveConversationId() {
+  if (process.env.ANTIGRAVITY_CONVERSATION_ID) {
+    return process.env.ANTIGRAVITY_CONVERSATION_ID;
+  }
+  for (const connPath of [RUNTIME_CONN_FILE, join(DATA_DIR, 'ls-conn.json')]) {
+    if (!existsSync(connPath)) continue;
+    try {
+      const parsed = JSON.parse(await readFile(connPath, 'utf8'));
+      if (parsed?.conversationId) return String(parsed.conversationId);
+    } catch {
+      // ignore invalid file
+    }
+  }
+  return '';
 }
 
 function postLs({ address, token }, method, payload = {}) {
@@ -226,8 +243,12 @@ async function fetchParsedStatus(force = false) {
 async function buildSnapshot(force = false, overrideSettings = null) {
   const settings = overrideSettings ?? (await loadSettings());
   const now = Date.now();
+  const contextPromise = resolveConversationId()
+    .then((conversationId) => readConversationContext({ conversationId }))
+    .catch(() => null);
+
   try {
-    const status = await fetchParsedStatus(force);
+    const [status, context] = await Promise.all([fetchParsedStatus(force), contextPromise]);
     const measured = status.pools.map((p) => measurePool(p, now, settings.threshold));
     return {
       ok: true,
@@ -235,11 +256,13 @@ async function buildSnapshot(force = false, overrideSettings = null) {
       plan: status.plan,
       pools: status.pools,
       measured,
+      context,
       settings,
       generatedAt: cachedAt || now,
       error: null,
     };
   } catch (err) {
+    const context = await contextPromise;
     const fallback =
       cachedStatus && Array.isArray(cachedStatus.pools) && cachedStatus.pools.length > 0
         ? { plan: cachedStatus.plan, pools: normalizeFallbackPools(cachedStatus.pools, now), fetchedAt: cachedAt }
@@ -251,6 +274,7 @@ async function buildSnapshot(force = false, overrideSettings = null) {
       plan: fallback?.plan ?? cachedStatus?.plan ?? null,
       pools,
       measured: pools.map((p) => measurePool(p, now, settings.threshold)),
+      context,
       settings,
       generatedAt: fallback?.fetchedAt || cachedAt || now,
       error: formatLsError(err),
@@ -273,6 +297,13 @@ function summaryText(snap) {
   }
   if (visible.length === 0) {
     lines.push('All quota pools are currently behind an even pace.');
+  }
+  if (snap.settings.showContext && snap.context) {
+    const cm = measureContext(snap.context, snap.settings.contextCompactK);
+    const compactNote = cm.compactTokens > 0 ? ` · compact ~${formatTokens(cm.compactTokens)}` : '';
+    lines.push(
+      `Context (${cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}`,
+    );
   }
   return lines.join('\n');
 }
@@ -386,6 +417,8 @@ server.registerTool(
       indicator: z.string().optional(),
       showForecast: z.boolean().optional(),
       showReset: z.boolean().optional(),
+      showContext: z.boolean().optional(),
+      contextCompactK: z.number().optional(),
     },
     annotations: {
       readOnlyHint: false,

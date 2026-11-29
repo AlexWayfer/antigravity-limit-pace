@@ -6,18 +6,26 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = process.env.PLUGIN_ROOT || dirname(__dirname);
 const address = process.env.ANTIGRAVITY_LS_ADDRESS;
 const token = process.env.ANTIGRAVITY_CSRF_TOKEN;
+const conversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || '';
 
 function writeConnIfChanged(targetPath) {
   try {
     try {
       const prev = JSON.parse(readFileSync(targetPath, 'utf8'));
-      if (prev?.address === address && prev?.token === token) return;
+      if (
+        prev?.address === address &&
+        prev?.token === token &&
+        (!conversationId || prev?.conversationId === conversationId)
+      ) {
+        return;
+      }
     } catch {
       // file missing or unreadable — proceed to write
     }
     mkdirSync(dirname(targetPath), { recursive: true });
     const tmp = `${targetPath}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ address, token, updatedAt: Date.now() }), 'utf8');
+    const payload = { address, token, ...(conversationId ? { conversationId } : {}), updatedAt: Date.now() };
+    writeFileSync(tmp, JSON.stringify(payload), 'utf8');
     renameSync(tmp, targetPath);
   } catch {
     // non-fatal
