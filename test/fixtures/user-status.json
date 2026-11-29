@@ -1,0 +1,32 @@
+{
+  "userStatus": {
+    "userTier": {
+      "name": "Google AI Ultra"
+    },
+    "planStatus": {
+      "planInfo": {
+        "planName": "Pro"
+      }
+    },
+    "cascadeModelConfigData": {
+      "clientModelConfigs": [
+        {
+          "label": "Gemini 4 Carbon (Medium)",
+          "modelId": "gemini-4-carbon-medium",
+          "quotaInfo": {
+            "remainingFraction": 0.8875792,
+            "resetTime": "2026-11-28T01:46:58Z"
+          }
+        },
+        {
+          "label": "Claude Opus 5.5 (High)",
+          "modelId": "claude-opus-5-5-high",
+          "quotaInfo": {
+            "remainingFraction": 1,
+            "resetTime": "2026-11-28T03:04:49Z"
+          }
+        }
+      ]
+    }
+  }
+}

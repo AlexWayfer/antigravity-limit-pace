@@ -1,0 +1,16 @@
+{
+  "name": "limit-pace",
+  "displayName": "Limit Pace",
+  "version": "0.1.0",
+  "description": "Live quota usage, even-pace comparison, and burn-rate forecast for Gemini and Claude pools in the side pane and sidebar.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "AlexWayfer",
+    "url": "https://github.com/AlexWayfer"
+  },
+  "suggestedPrompts": [
+    "Open Limit Pace beside this chat",
+    "How much of my quota is left vs even pace?",
+    "Show my current Gemini and Claude limit forecast"
+  ]
+}

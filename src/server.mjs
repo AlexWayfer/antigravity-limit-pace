@@ -1,0 +1,408 @@
+import http from 'node:http';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import {
+  DEFAULT_SETTINGS,
+  filterPools,
+  formatFigures,
+  measurePool,
+  normalizeSettings,
+  parseQuotaSummary,
+  parseUserStatus,
+} from './quota.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = process.env.PLUGIN_ROOT || dirname(__dirname);
+const DATA_DIR =
+  process.env.PLUGIN_DATA ||
+  join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace', '.runtime');
+const RUNTIME_CONN_FILE = join(PLUGIN_ROOT, '.runtime', 'ls-conn.json');
+const SETTINGS_FILE = join(DATA_DIR, 'settings.json');
+const LAST_STATUS_FILE = join(DATA_DIR, 'last-status.json');
+const APP_HTML_FILE = join(__dirname, 'app.html');
+
+const APP_URI = 'ui://limit-pace/app.html';
+const APP_MIME = 'text/html;profile=mcp-app';
+const FRESH_MS = 15_000;
+
+let cachedStatus = null;
+let cachedAt = 0;
+let inflightStatus = null;
+
+async function writeAtomic(filePath, content) {
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmp, content, 'utf8');
+  await rename(tmp, filePath);
+}
+
+async function loadSettings() {
+  try {
+    const raw = JSON.parse(await readFile(SETTINGS_FILE, 'utf8'));
+    return normalizeSettings(raw);
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+async function saveSettings(patch) {
+  const current = await loadSettings();
+  const next = normalizeSettings({ ...current, ...(patch || {}) });
+  await writeAtomic(SETTINGS_FILE, JSON.stringify(next, null, 2));
+  return next;
+}
+
+async function candidateConnections() {
+  const list = [];
+  const seen = new Set();
+  const pushUnique = (source, address, token) => {
+    if (!address || !token) return;
+    const sig = `${address}|${token}`;
+    if (seen.has(sig)) return;
+    seen.add(sig);
+    list.push({ source, address, token });
+  };
+  pushUnique('env', process.env.ANTIGRAVITY_LS_ADDRESS, process.env.ANTIGRAVITY_CSRF_TOKEN);
+  for (const connPath of [RUNTIME_CONN_FILE, join(DATA_DIR, 'ls-conn.json')]) {
+    if (!existsSync(connPath)) continue;
+    try {
+      const parsed = JSON.parse(await readFile(connPath, 'utf8'));
+      pushUnique('file', parsed?.address, parsed?.token);
+    } catch {
+      // ignore invalid file
+    }
+  }
+  return list;
+}
+
+function postLs({ address, token }, method, payload = {}) {
+  return new Promise((resolve, reject) => {
+    const [rawHost, portStr] = String(address).split(':');
+    const port = Number(portStr);
+    if (!rawHost || !Number.isFinite(port)) {
+      reject(new Error(`Invalid LS address: ${address}`));
+      return;
+    }
+    const host = rawHost === 'localhost' ? '127.0.0.1' : rawHost;
+    const body = JSON.stringify(payload);
+    const req = http.request(
+      {
+        hostname: host,
+        port,
+        path: `/exa.language_server_pb.LanguageServerService/${method}`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-codeium-csrf-token': token,
+          'Content-Length': Buffer.byteLength(body),
+        },
+        timeout: 2500,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            reject(new Error(`HTTP ${res.statusCode}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(text));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('LS request timed out')));
+    req.end(body);
+  });
+}
+
+function isConnRefused(err) {
+  if (!err) return false;
+  if (err.code === 'ECONNREFUSED' || err.name === 'AggregateError') return true;
+  if (Array.isArray(err.errors) && err.errors.some((e) => e?.code === 'ECONNREFUSED')) return true;
+  return /ECONNREFUSED/i.test(String(err.message || ''));
+}
+
+function formatLsError(err) {
+  if (isConnRefused(err)) {
+    return 'Server restarted · send any message in chat to resync.';
+  }
+  const msg = String(err?.message || '').trim();
+  return msg || String(err?.name || err || 'Failed to reach Antigravity Language Server');
+}
+
+function normalizeFallbackPools(pools, now) {
+  if (!Array.isArray(pools)) return [];
+  return pools.map((p) => {
+    if (p?.resetTime) {
+      const rst = Date.parse(p.resetTime);
+      if (Number.isFinite(rst) && rst <= now) {
+        return { ...p, remainingFraction: 1, resetTime: null };
+      }
+    }
+    return p;
+  });
+}
+
+async function loadPersistedStatus(now) {
+  try {
+    const saved = JSON.parse(await readFile(LAST_STATUS_FILE, 'utf8'));
+    if (!saved || !Array.isArray(saved.pools)) return null;
+    const activePools = normalizeFallbackPools(saved.pools, now);
+    if (activePools.length === 0) return null;
+    return { plan: saved.plan ?? null, pools: activePools, fetchedAt: saved.fetchedAt || now };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchParsedStatus(force = false) {
+  if (!force && cachedStatus && Date.now() - cachedAt < FRESH_MS) {
+    return cachedStatus;
+  }
+  if (inflightStatus) return inflightStatus;
+
+  inflightStatus = (async () => {
+    const candidates = await candidateConnections();
+    if (candidates.length === 0) {
+      const noConn = new Error('Waiting for first chat message to connect to local server.');
+      noConn.waitingForSync = true;
+      throw noConn;
+    }
+    let lastErr = null;
+    for (const candidate of candidates) {
+      try {
+        const [summaryRes, statusRes] = await Promise.allSettled([
+          postLs(candidate, 'RetrieveUserQuotaSummary', force ? { forceRefresh: true } : {}),
+          postLs(candidate, 'GetUserStatus', {}),
+        ]);
+
+        if (summaryRes.status === 'rejected' && statusRes.status === 'rejected') {
+          lastErr = summaryRes.reason || statusRes.reason;
+          continue;
+        }
+
+        const summaryRaw = summaryRes.status === 'fulfilled' ? summaryRes.value : null;
+        const statusRaw = statusRes.status === 'fulfilled' ? statusRes.value : null;
+        const parsed = summaryRaw
+          ? parseQuotaSummary(summaryRaw, statusRaw)
+          : parseUserStatus(statusRaw);
+
+        cachedStatus = parsed;
+        cachedAt = Date.now();
+        await writeAtomic(
+          LAST_STATUS_FILE,
+          JSON.stringify({ ...parsed, fetchedAt: cachedAt }),
+        ).catch(() => {});
+        return parsed;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (isConnRefused(lastErr)) {
+      const staleErr = new Error(formatLsError(lastErr));
+      staleErr.waitingForSync = true;
+      throw staleErr;
+    }
+    throw new Error(formatLsError(lastErr));
+  })().finally(() => {
+    inflightStatus = null;
+  });
+
+  return inflightStatus;
+}
+
+async function buildSnapshot(force = false, overrideSettings = null) {
+  const settings = overrideSettings ?? (await loadSettings());
+  const now = Date.now();
+  try {
+    const status = await fetchParsedStatus(force);
+    const measured = status.pools.map((p) => measurePool(p, now, settings.threshold));
+    return {
+      ok: true,
+      waitingForSync: false,
+      plan: status.plan,
+      pools: status.pools,
+      measured,
+      settings,
+      generatedAt: cachedAt || now,
+      error: null,
+    };
+  } catch (err) {
+    const fallback =
+      cachedStatus && Array.isArray(cachedStatus.pools) && cachedStatus.pools.length > 0
+        ? { plan: cachedStatus.plan, pools: normalizeFallbackPools(cachedStatus.pools, now), fetchedAt: cachedAt }
+        : await loadPersistedStatus(now);
+    const pools = fallback?.pools ?? [];
+    return {
+      ok: false,
+      waitingForSync: Boolean(err?.waitingForSync),
+      plan: fallback?.plan ?? cachedStatus?.plan ?? null,
+      pools,
+      measured: pools.map((p) => measurePool(p, now, settings.threshold)),
+      settings,
+      generatedAt: fallback?.fetchedAt || cachedAt || now,
+      error: formatLsError(err),
+    };
+  }
+}
+
+function summaryText(snap) {
+  if (!snap.ok && snap.measured.length === 0) {
+    return `Limit Pace unavailable: ${snap.error}`;
+  }
+  const visible = filterPools(snap.measured, snap.settings);
+  const lines = [];
+  if (snap.plan) lines.push(`Plan: ${snap.plan}`);
+  for (const m of visible) {
+    const figs = formatFigures(m, snap.settings.figures);
+    const fc = snap.settings.showForecast && m.forecast ? ` · ${m.forecast.text}` : '';
+    const rst = snap.settings.showReset && m.resetText ? ` (${m.resetText})` : '';
+    lines.push(`${m.label} (${m.windowKind}): ${figs}${fc}${rst}`);
+  }
+  if (visible.length === 0) {
+    lines.push('All quota pools are currently behind an even pace.');
+  }
+  return lines.join('\n');
+}
+
+function toToolResult(snap) {
+  return {
+    content: [{ type: 'text', text: summaryText(snap) }],
+    structuredContent: snap,
+  };
+}
+
+let lastHtml = '';
+async function readAppHtml() {
+  try {
+    lastHtml = await readFile(APP_HTML_FILE, 'utf8');
+  } catch {
+    // keep cached html if transient error
+  }
+  return lastHtml;
+}
+
+const server = new McpServer({
+  name: 'limit-pace',
+  version: '0.1.0',
+});
+
+server.registerResource(
+  'Limit Pace UI',
+  APP_URI,
+  {
+    mimeType: APP_MIME,
+    description: 'Interactive rate-limit pace and forecast widget for Antigravity.',
+    _meta: {
+      ui: { prefersBorder: false },
+    },
+  },
+  async () => ({
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: APP_MIME,
+        text: await readAppHtml(),
+        _meta: {
+          ui: { prefersBorder: false },
+        },
+      },
+    ],
+  }),
+);
+
+server.registerTool(
+  'open_limit_pace',
+  {
+    title: 'Limit Pace',
+    description:
+      'Show Antigravity model quota usage against an even pace with burn-rate forecast. Opens in the side pane or sidebar.',
+    inputSchema: {},
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: APP_URI,
+        visibility: ['model', 'app'],
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'Limit Pace' },
+          { type: 'global', title: 'Limit Pace' },
+        ],
+      },
+    },
+  },
+  async () => toToolResult(await buildSnapshot(false)),
+);
+
+server.registerTool(
+  'refresh_limits',
+  {
+    title: 'Refresh Limit Pace',
+    description: 'Fetch latest quota numbers and current settings.',
+    inputSchema: {
+      force: z.boolean().optional(),
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  async ({ force }) => toToolResult(await buildSnapshot(Boolean(force))),
+);
+
+server.registerTool(
+  'save_settings',
+  {
+    title: 'Save Limit Pace Settings',
+    description: 'Persist widget display preferences.',
+    inputSchema: {
+      gemini: z.string().optional(),
+      claude: z.string().optional(),
+      threshold: z.number().optional(),
+      figures: z.string().optional(),
+      indicator: z.string().optional(),
+      showForecast: z.boolean().optional(),
+      showReset: z.boolean().optional(),
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  async (patch) => {
+    const saved = await saveSettings(patch);
+    return toToolResult(await buildSnapshot(false, saved));
+  },
+);
+
+const transport = new StdioServerTransport();
+await server.connect(transport);
