@@ -56,6 +56,8 @@ test('measurePool detects 5h vs 7d windows and computes rounded diff and pace le
     [0, 30, 'ahead'],     // 30% / 29% -> diff +1 -> ahead (red)
     [5, 24, 'close'],     // 24% / 29% -> diff -5 -> within 5 -> close (yellow)
     [5, 23, 'behind'],    // 23% / 29% -> diff -6 -> behind (green)
+    [5, 34, 'close'],     // 34% / 29% -> diff +5 -> within 5 -> close (yellow)
+    [5, 35, 'ahead'],     // 35% / 29% -> diff +6 -> ahead (red)
   ]) {
     const m = measurePool(
       { key: 'gemini', label: 'Gemini', remainingFraction: 1 - used / 100, resetTime: reset7d },
