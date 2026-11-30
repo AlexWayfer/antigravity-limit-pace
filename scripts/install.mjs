@@ -76,9 +76,30 @@ await cp(join(BUILD_ROOT, 'src'), join(TARGET_DIR, 'src'), { recursive: true, fo
 await cp(join(BUILD_ROOT, 'test', 'quota.test.mjs'), join(TARGET_DIR, 'test', 'quota.test.mjs'), { force: true });
 
 // 2. Seed .runtime/ls-conn.json so sidebar / side pane works immediately before next SessionStart
+const connFile = join(TARGET_DIR, '.runtime', 'ls-conn.json');
+let prevConn = null;
+try {
+  prevConn = JSON.parse(await readFile(connFile, 'utf8'));
+} catch {
+  // ignore missing file
+}
+const seedConvId = process.env.ANTIGRAVITY_CONVERSATION_ID || prevConn?.conversationId || '';
 const connTmp = join(TARGET_DIR, '.runtime', `ls-conn.${process.pid}.tmp`);
-await writeFile(connTmp, JSON.stringify({ address, token, updatedAt: Date.now() }, null, 2), 'utf8');
-await rename(connTmp, join(TARGET_DIR, '.runtime', 'ls-conn.json'));
+await writeFile(
+  connTmp,
+  JSON.stringify(
+    {
+      address,
+      token,
+      ...(seedConvId ? { conversationId: seedConvId } : {}),
+      updatedAt: Date.now(),
+    },
+    null,
+    2,
+  ),
+  'utf8',
+);
+await rename(connTmp, connFile);
 
 // Verify JSON manifests parse cleanly
 JSON.parse(await readFile(join(TARGET_DIR, 'plugin.json'), 'utf8'));

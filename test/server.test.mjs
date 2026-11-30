@@ -420,3 +420,195 @@ test('includes active conversation context in snapshot and persists context sett
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('isolates parallel chats via hook stdin + explicit conversationId, and uses max(lastUserViewTime, lastUserInputTime) when unpinned', async () => {
+  const { cp, mkdir, writeFile } = await import('node:fs/promises');
+  const { spawn } = await import('node:child_process');
+  const fixtureJson = await readFile(REAL_FIXTURE, 'utf8');
+  const summaryJson = await readFile(SUMMARY_FIXTURE, 'utf8');
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'limit-pace-parallel-'));
+  const tmpData = join(tmpRoot, 'data');
+  const tmpBrain = join(tmpRoot, 'brain');
+  const convA = 'conv-parallel-a';
+  const convB = 'conv-parallel-b';
+
+  await mkdir(join(tmpBrain, convA, '.system_generated', 'logs'), { recursive: true });
+  await mkdir(join(tmpBrain, convB, '.system_generated', 'logs'), { recursive: true });
+  await mkdir(join(tmpRoot, 'hooks'), { recursive: true });
+  await cp(join(ROOT, 'plugin', 'hooks', 'save-ls.mjs'), join(tmpRoot, 'hooks', 'save-ls.mjs'));
+
+  // convA is an active 210K chat; convB was compacted to 3.8K
+  await writeFile(
+    join(tmpBrain, convA, '.system_generated', 'logs', 'transcript.jsonl'),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-medium',
+      input_tokens: 10000,
+      cache_read_tokens: 199000,
+      output_tokens: 1000,
+    }) + '\n',
+    'utf8',
+  );
+  await writeFile(
+    join(tmpBrain, convB, '.system_generated', 'logs', 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-medium',
+        input_tokens: 3000,
+        cache_read_tokens: 440000,
+        output_tokens: 1000,
+      }),
+      JSON.stringify({ type: 'CHECKPOINT', status: 'DONE', output_tokens: 3844 }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const sentCompacts = [];
+  let trajectories = {
+    [convA]: {
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      annotations: { lastUserViewTime: '2026-11-30T06:10:00Z' },
+      lastUserInputTime: '2026-11-30T06:18:00Z',
+      lastModifiedTime: '2026-11-30T06:18:05Z',
+    },
+    [convB]: {
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      annotations: { lastUserViewTime: '2026-11-30T06:15:00Z' },
+      lastUserInputTime: '2026-11-30T06:12:00Z',
+      lastModifiedTime: '2026-11-30T06:12:14Z',
+    },
+  };
+
+  const mockLs = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      if (req.method === 'POST' && req.headers['x-codeium-csrf-token'] === 'test-csrf') {
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(fixtureJson);
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(summaryJson);
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ trajectorySummaries: trajectories }));
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetSlashCommands') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ commands: [{ info: { name: 'compact' } }] }));
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage') {
+          sentCompacts.push(JSON.parse(rawBody));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+          return;
+        }
+      }
+      res.writeHead(403);
+      res.end('forbidden');
+    });
+  });
+
+  await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLs.address();
+
+  // Simulate PreToolUse hook receiving conversationId + toolCall via stdin JSON
+  const hookStdout = await new Promise((resolve, reject) => {
+    const envCopy = { ...process.env };
+    delete envCopy.ANTIGRAVITY_CONVERSATION_ID;
+    const child = spawn(process.execPath, [join(tmpRoot, 'hooks', 'save-ls.mjs')], {
+      env: {
+        ...envCopy,
+        PLUGIN_ROOT: tmpRoot,
+        PLUGIN_DATA: tmpData,
+        ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (c) => {
+      out += c.toString('utf8');
+    });
+    child.on('error', reject);
+    child.on('close', (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`hook exit ${code}`))));
+    child.stdin.end(
+      JSON.stringify({
+        conversationId: convA,
+        toolCall: {
+          id: 'toolu_01',
+          name: 'mcp_limit-pace_limit-pace_open_limit_pace',
+          args: {},
+        },
+      }),
+    );
+  });
+  assert.deepEqual(JSON.parse(hookStdout), { decision: 'allow' });
+
+  const serverEnv = { ...process.env };
+  delete serverEnv.ANTIGRAVITY_CONVERSATION_ID;
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(ROOT, 'dist', 'server.mjs')],
+    env: {
+      ...serverEnv,
+      ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+      ANTIGRAVITY_BRAIN_DIR: tmpBrain,
+      PLUGIN_ROOT: tmpRoot,
+      PLUGIN_DATA: tmpData,
+    },
+  });
+
+  const client = new Client({ name: 'test-parallel', version: '1.0.0' });
+  try {
+    await client.connect(transport);
+
+    // 1. Even if user temporarily switches view to convB before open_limit_pace runs,
+    // PreInvocation stdin recorded convA so open_limit_pace binds ownerConversationId = convA.
+    trajectories[convB].annotations.lastUserViewTime = '2026-11-30T06:19:00Z';
+    const opened = await client.callTool({ name: 'open_limit_pace', arguments: {} });
+    assert.equal(opened.structuredContent?.ownerConversationId, convA);
+    assert.equal(opened.structuredContent?.context?.conversationId, convA);
+    assert.equal(opened.structuredContent?.context?.currentTokens, 210000);
+    assert.equal(opened.structuredContent?.context?.justCompacted, false);
+
+    // 2. Refreshing with pinned conversationId = convA stays on convA (210K), NOT convB (3.8K Compacted)
+    const refreshedA = await client.callTool({
+      name: 'refresh_limits',
+      arguments: { force: false, conversationId: convA },
+    });
+    assert.equal(refreshedA.structuredContent?.context?.conversationId, convA);
+    assert.equal(refreshedA.structuredContent?.context?.currentTokens, 210000);
+    assert.equal(refreshedA.structuredContent?.context?.justCompacted, false);
+
+    // 3. Compacting from convA's pane compacts convA, NOT convB
+    const compactedA = await client.callTool({
+      name: 'compact_context',
+      arguments: { conversationId: convA },
+    });
+    assert.equal(compactedA.structuredContent?.compactResult?.ok, true);
+    assert.equal(sentCompacts.length, 1);
+    assert.equal(sentCompacts[0].cascadeId, convA);
+
+    // 4. Unpinned global refresh uses max(lastUserViewTime, lastUserInputTime):
+    // When convA gets a newer lastUserInputTime (user typed in convA without switching tabs), convA wins over convB's older view time.
+    trajectories[convA].lastUserInputTime = '2026-11-30T06:20:00Z';
+    const unpinned = await client.callTool({ name: 'refresh_limits', arguments: { force: false } });
+    assert.equal(unpinned.structuredContent?.context?.conversationId, convA);
+  } finally {
+    await client.close().catch(() => {});
+    mockLs.close();
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

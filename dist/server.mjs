@@ -22082,6 +22082,7 @@ var FRESH_MS = 15e3;
 var cachedStatus = null;
 var cachedAt = 0;
 var inflightStatus = null;
+var lastConsumedOpenAt = 0;
 async function writeAtomic(filePath, content) {
   await mkdir(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -22123,19 +22124,29 @@ async function candidateConnections() {
   }
   return list;
 }
-async function resolveConversationId() {
-  if (process.env.ANTIGRAVITY_CONVERSATION_ID) {
-    return process.env.ANTIGRAVITY_CONVERSATION_ID;
-  }
+async function readConnMetadata() {
+  let best = null;
   for (const connPath of [RUNTIME_CONN_FILE, join2(DATA_DIR, "ls-conn.json")]) {
     if (!existsSync(connPath)) continue;
     try {
       const parsed = JSON.parse(await readFile2(connPath, "utf8"));
-      if (parsed?.conversationId) return String(parsed.conversationId);
+      if (!best || Number(parsed?.updatedAt || 0) >= Number(best?.updatedAt || 0)) {
+        best = parsed;
+      }
     } catch {
     }
   }
-  return "";
+  return {
+    conversationId: best?.conversationId ? String(best.conversationId) : "",
+    lastOpenConversationId: best?.lastOpenConversationId ? String(best.lastOpenConversationId) : "",
+    lastOpenAt: Number(best?.lastOpenAt || 0)
+  };
+}
+function extractMetaConversationId(extra) {
+  const meta = extra?._meta;
+  if (!meta || typeof meta !== "object") return "";
+  const direct = meta.conversationId || meta.cascadeId || meta["com.google.antigravity/conversation"]?.conversationId || meta["com.google.antigravity/context"]?.conversationId || "";
+  return direct ? String(direct).trim() : "";
 }
 function postLs({ address, token }, method, payload = {}) {
   return new Promise((resolve, reject) => {
@@ -22267,76 +22278,114 @@ async function fetchParsedStatus(force = false) {
   });
   return inflightStatus;
 }
-async function fetchLiveTrajectoryInfo(candidates, preferredId = "") {
-  const pinnedEnvId = process.env.ANTIGRAVITY_CONVERSATION_ID || "";
+function parseIsoMs(val) {
+  if (!val) return 0;
+  const ms = Date.parse(String(val));
+  return Number.isFinite(ms) ? ms : 0;
+}
+async function fetchLiveTrajectoryInfo(candidates, { pinnedId = "", fallbackId = "" } = {}) {
+  const effectivePinned = pinnedId || process.env.ANTIGRAVITY_CONVERSATION_ID || "";
   for (const candidate of candidates) {
     try {
       const res = await postLs(candidate, "GetAllCascadeTrajectories", {});
       const summaries = res?.trajectorySummaries;
       if (!summaries || typeof summaries !== "object") return null;
-      if (pinnedEnvId && summaries[pinnedEnvId]) {
-        const st2 = String(summaries[pinnedEnvId]?.status ?? "");
+      if (effectivePinned) {
+        const entry2 = summaries[effectivePinned];
+        const st2 = String(entry2?.status ?? "");
         return {
-          conversationId: pinnedEnvId,
+          conversationId: effectivePinned,
           isBusy: Boolean(st2 && st2 !== "CASCADE_RUN_STATUS_IDLE"),
-          fromLive: true
+          fromLive: Boolean(entry2),
+          pinned: true
         };
       }
       let bestId = "";
-      let bestTs = -1;
+      let bestScore = -1;
       for (const [id, item] of Object.entries(summaries)) {
         const rootId = item?.trajectoryMetadata?.rootConversationId;
         if (rootId && rootId !== id) continue;
-        const viewStr = item?.annotations?.lastUserViewTime || item?.lastModifiedTime || "";
-        const ts = viewStr ? Date.parse(viewStr) : NaN;
-        const score = Number.isFinite(ts) ? ts : 0;
-        if (score > bestTs) {
-          bestTs = score;
+        const viewMs = parseIsoMs(item?.annotations?.lastUserViewTime);
+        const inputMs = parseIsoMs(item?.lastUserInputTime);
+        const modMs = parseIsoMs(item?.lastModifiedTime);
+        const userMs = Math.max(viewMs, inputMs);
+        const score = userMs > 0 ? userMs : modMs;
+        if (score > bestScore) {
+          bestScore = score;
           bestId = id;
         }
       }
-      const activeId = bestId || preferredId;
+      const activeId = bestId || fallbackId;
       if (!activeId) return null;
       const entry = summaries[activeId];
       const st = String(entry?.status ?? "");
       return {
         conversationId: activeId,
         isBusy: Boolean(st && st !== "CASCADE_RUN_STATUS_IDLE"),
-        fromLive: Boolean(entry)
+        fromLive: Boolean(entry),
+        pinned: false
       };
     } catch {
     }
   }
   return null;
 }
-async function readActiveContext(candidates) {
-  const fallbackId = await resolveConversationId();
-  const live = candidates.length > 0 ? await fetchLiveTrajectoryInfo(candidates, fallbackId) : null;
-  const conversationId = live?.conversationId || fallbackId;
-  const allowFallback = !live?.fromLive && !process.env.ANTIGRAVITY_CONVERSATION_ID;
-  const ctx = await readConversationContext({ conversationId, allowFallback }).catch(() => null);
-  if (!ctx) return null;
+async function resolveTargetConversation(candidates, { explicitId = "", forOpenTool = false } = {}) {
+  const connMeta = await readConnMetadata();
+  let pinnedId = explicitId ? String(explicitId).trim() : "";
+  if (!pinnedId && process.env.ANTIGRAVITY_CONVERSATION_ID) {
+    pinnedId = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  }
+  if (!pinnedId && forOpenTool && connMeta.lastOpenConversationId && connMeta.lastOpenAt > 0 && connMeta.lastOpenAt !== lastConsumedOpenAt && Date.now() - connMeta.lastOpenAt < 15e3) {
+    pinnedId = connMeta.lastOpenConversationId;
+    lastConsumedOpenAt = connMeta.lastOpenAt;
+  }
+  const fallbackId = pinnedId || connMeta.conversationId || "";
+  const live = candidates.length > 0 ? await fetchLiveTrajectoryInfo(candidates, { pinnedId, fallbackId }) : null;
+  const conversationId = pinnedId || live?.conversationId || fallbackId;
+  const allowFallback = !pinnedId && !live?.fromLive;
   return {
-    ...ctx,
-    isBusy: Boolean(live?.isBusy)
+    conversationId,
+    pinnedId,
+    isBusy: Boolean(live?.isBusy),
+    allowFallback
   };
 }
-async function triggerContextCompaction() {
+async function readActiveContext(candidates, options = {}) {
+  const resolved = await resolveTargetConversation(candidates, options);
+  const ctx = await readConversationContext({
+    conversationId: resolved.conversationId,
+    allowFallback: resolved.allowFallback
+  }).catch(() => null);
+  const ownerId = resolved.pinnedId || ctx?.conversationId || resolved.conversationId || null;
+  if (!ctx) {
+    return { context: null, ownerConversationId: ownerId };
+  }
+  return {
+    context: {
+      ...ctx,
+      isBusy: resolved.isBusy
+    },
+    ownerConversationId: ownerId
+  };
+}
+async function triggerContextCompaction(explicitId = "") {
   const candidates = await candidateConnections();
   if (candidates.length === 0) {
     return { ok: false, error: "Waiting for local server connection." };
   }
-  const fallbackId = await resolveConversationId();
-  const live = await fetchLiveTrajectoryInfo(candidates, fallbackId);
-  const conversationId = live?.conversationId || fallbackId;
+  const resolved = await resolveTargetConversation(candidates, { explicitId, forOpenTool: false });
+  const conversationId = resolved.conversationId;
   if (!conversationId) {
     return { ok: false, error: "No active conversation found." };
   }
-  if (live?.isBusy) {
+  if (resolved.isBusy) {
     return { ok: false, error: "Wait for the current turn to finish." };
   }
-  const allowFallback = !live?.fromLive && !process.env.ANTIGRAVITY_CONVERSATION_ID;
-  const ctx = await readConversationContext({ conversationId, allowFallback }).catch(() => null);
+  const ctx = await readConversationContext({
+    conversationId,
+    allowFallback: resolved.allowFallback
+  }).catch(() => null);
   const targetId = ctx?.conversationId || conversationId;
   if (!ctx || ctx.currentTokens <= 0) {
     return { ok: false, error: "Nothing to compact yet." };
@@ -22381,13 +22430,21 @@ async function triggerContextCompaction() {
   }
   return { ok: false, error: formatLsError(lastErr) };
 }
-async function buildSnapshot(force = false, overrideSettings = null) {
+async function buildSnapshot({
+  force = false,
+  overrideSettings = null,
+  conversationId = "",
+  forOpenTool = false
+} = {}) {
   const settings = overrideSettings ?? await loadSettings();
   const now = Date.now();
   const candidates = await candidateConnections();
-  const contextPromise = readActiveContext(candidates).catch(() => null);
+  const contextPromise = readActiveContext(candidates, {
+    explicitId: conversationId,
+    forOpenTool
+  }).catch(() => ({ context: null, ownerConversationId: conversationId || null }));
   try {
-    const [status, context] = await Promise.all([fetchParsedStatus(force), contextPromise]);
+    const [status, ctxInfo] = await Promise.all([fetchParsedStatus(force), contextPromise]);
     const measured = status.pools.map((p) => measurePool(p, now, settings.threshold));
     return {
       ok: true,
@@ -22395,13 +22452,14 @@ async function buildSnapshot(force = false, overrideSettings = null) {
       plan: status.plan,
       pools: status.pools,
       measured,
-      context,
+      context: ctxInfo.context,
+      ...forOpenTool || conversationId ? { ownerConversationId: ctxInfo.ownerConversationId } : {},
       settings,
       generatedAt: cachedAt || now,
       error: null
     };
   } catch (err) {
-    const context = await contextPromise;
+    const ctxInfo = await contextPromise;
     const fallback = cachedStatus && Array.isArray(cachedStatus.pools) && cachedStatus.pools.length > 0 ? { plan: cachedStatus.plan, pools: normalizeFallbackPools(cachedStatus.pools, now), fetchedAt: cachedAt } : await loadPersistedStatus(now);
     const pools = fallback?.pools ?? [];
     return {
@@ -22410,7 +22468,8 @@ async function buildSnapshot(force = false, overrideSettings = null) {
       plan: fallback?.plan ?? cachedStatus?.plan ?? null,
       pools,
       measured: pools.map((p) => measurePool(p, now, settings.threshold)),
-      context,
+      context: ctxInfo.context,
+      ...forOpenTool || conversationId ? { ownerConversationId: ctxInfo.ownerConversationId } : {},
       settings,
       generatedAt: fallback?.fetchedAt || cachedAt || now,
       error: formatLsError(err)
@@ -22507,7 +22566,12 @@ server.registerTool(
       }
     }
   },
-  async () => toToolResult(await buildSnapshot(false))
+  async (_args, extra) => {
+    const metaConvId = extractMetaConversationId(extra);
+    return toToolResult(
+      await buildSnapshot({ force: false, conversationId: metaConvId, forOpenTool: true })
+    );
+  }
 );
 server.registerTool(
   "refresh_limits",
@@ -22515,7 +22579,8 @@ server.registerTool(
     title: "Refresh Limit Pace",
     description: "Fetch latest quota numbers and current settings.",
     inputSchema: {
-      force: external_exports.boolean().optional()
+      force: external_exports.boolean().optional(),
+      conversationId: external_exports.string().optional()
     },
     annotations: {
       readOnlyHint: true,
@@ -22528,7 +22593,10 @@ server.registerTool(
       }
     }
   },
-  async ({ force }) => toToolResult(await buildSnapshot(Boolean(force)))
+  async ({ force, conversationId }, extra) => {
+    const cid = conversationId || extractMetaConversationId(extra);
+    return toToolResult(await buildSnapshot({ force: Boolean(force), conversationId: cid }));
+  }
 );
 server.registerTool(
   "save_settings",
@@ -22544,7 +22612,8 @@ server.registerTool(
       showForecast: external_exports.boolean().optional(),
       showReset: external_exports.boolean().optional(),
       showContext: external_exports.boolean().optional(),
-      contextCompactK: external_exports.number().optional()
+      contextCompactK: external_exports.number().optional(),
+      conversationId: external_exports.string().optional()
     },
     annotations: {
       readOnlyHint: false,
@@ -22557,9 +22626,13 @@ server.registerTool(
       }
     }
   },
-  async (patch) => {
-    const saved = await saveSettings(patch);
-    return toToolResult(await buildSnapshot(false, saved));
+  async (patch, extra) => {
+    const { conversationId, ...settingsPatch } = patch || {};
+    const cid = conversationId || extractMetaConversationId(extra);
+    const saved = await saveSettings(settingsPatch);
+    return toToolResult(
+      await buildSnapshot({ force: false, overrideSettings: saved, conversationId: cid })
+    );
   }
 );
 server.registerTool(
@@ -22567,7 +22640,9 @@ server.registerTool(
   {
     title: "Compact Conversation Context",
     description: "Trigger native /compact on the active Antigravity conversation.",
-    inputSchema: {},
+    inputSchema: {
+      conversationId: external_exports.string().optional()
+    },
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -22579,9 +22654,11 @@ server.registerTool(
       }
     }
   },
-  async () => {
-    const compactResult = await triggerContextCompaction();
-    const snap = await buildSnapshot(false);
+  async ({ conversationId }, extra) => {
+    const cid = conversationId || extractMetaConversationId(extra);
+    const compactResult = await triggerContextCompaction(cid);
+    const targetId = compactResult.conversationId || cid;
+    const snap = await buildSnapshot({ force: false, conversationId: targetId });
     if (compactResult.ok && snap.context) {
       snap.context = { ...snap.context, compactInFlight: true };
     }

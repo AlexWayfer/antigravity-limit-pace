@@ -28,6 +28,9 @@ let compactWatchUntil = 0;
 let compactWatchTimer = null;
 let compactError = '';
 let compactErrorTimer = null;
+let rawOwnerConversationId = '';
+let hostConnected = false;
+let pendingPinnedRefresh = false;
 
 const headerEl = document.getElementById('header-slot');
 const settingsEl = document.getElementById('settings-slot');
@@ -396,23 +399,44 @@ function renderAll(includeSettings = false) {
   renderMetrics();
 }
 
+function effectiveConversationId() {
+  if (!rawOwnerConversationId) return '';
+  if (hostConnected && !app.getHostCapabilities()?.message) {
+    return '';
+  }
+  return rawOwnerConversationId;
+}
+
 async function refreshData(force = false) {
-  if (refreshing) return;
+  if (refreshing) {
+    if (effectiveConversationId()) pendingPinnedRefresh = true;
+    return;
+  }
   refreshing = true;
   renderHeader();
+  const cid = effectiveConversationId();
   try {
     const res = await app.callServerTool({
       name: 'refresh_limits',
-      arguments: { force },
+      arguments: { force, ...(cid ? { conversationId: cid } : {}) },
     });
     if (!res?.isError && res?.structuredContent) {
-      snapshot = res.structuredContent;
+      const latestCid = effectiveConversationId();
+      if (!latestCid || latestCid === cid) {
+        snapshot = res.structuredContent;
+      } else {
+        pendingPinnedRefresh = true;
+      }
     }
   } catch {
     // keep current snapshot
   } finally {
     refreshing = false;
     renderAll(false);
+    if (pendingPinnedRefresh) {
+      pendingPinnedRefresh = false;
+      void refreshData(false);
+    }
   }
 }
 
@@ -427,10 +451,11 @@ async function updateSetting(patch) {
   renderSettings();
   renderMetrics();
 
+  const cid = effectiveConversationId();
   try {
     const res = await app.callServerTool({
       name: 'save_settings',
-      arguments: optimistic,
+      arguments: { ...optimistic, ...(cid ? { conversationId: cid } : {}) },
     });
     if (!res?.isError && res?.structuredContent) {
       snapshot = res.structuredContent;
@@ -486,10 +511,11 @@ async function runCompactContext() {
   compactError = '';
   renderMetrics();
 
+  const cid = effectiveConversationId() || snapshot?.context?.conversationId || '';
   try {
     const res = await app.callServerTool({
       name: 'compact_context',
-      arguments: {},
+      arguments: cid ? { conversationId: cid } : {},
     });
     if (!res?.isError && res?.structuredContent) {
       snapshot = res.structuredContent;
@@ -563,9 +589,20 @@ function applyHostCtx(ctx) {
 }
 
 app.ontoolresult = (result) => {
-  if (result?.structuredContent) {
-    snapshot = result.structuredContent;
+  const sc = result?.structuredContent;
+  if (!sc) return;
+  const incomingOwner = sc.ownerConversationId || '';
+  const ownerChanged = Boolean(incomingOwner && incomingOwner !== rawOwnerConversationId);
+  if (incomingOwner) {
+    rawOwnerConversationId = incomingOwner;
+  }
+  if (!snapshot || (sc.generatedAt || 0) >= (snapshot.generatedAt || 0) || ownerChanged) {
+    snapshot = sc;
     renderAll(settingsOpen);
+  }
+  const ageMs = Date.now() - Number(sc.generatedAt || 0);
+  if (ownerChanged || ageMs > 5_000) {
+    void refreshData(false);
   }
 };
 
@@ -576,10 +613,13 @@ app.onhostcontextchanged = (ctx) => {
 renderAll(false);
 
 app.connect().then(() => {
+  hostConnected = true;
   applyHostCtx(app.getHostContext());
-  if (!snapshot) {
-    void refreshData(false);
-  }
+  setTimeout(() => {
+    if (!snapshot) {
+      void refreshData(false);
+    }
+  }, 120);
 });
 
 setInterval(() => {
