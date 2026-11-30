@@ -53,6 +53,7 @@ async function findNewestTranscript(brainDir) {
 export async function readConversationContext({
   brainDir = process.env.ANTIGRAVITY_BRAIN_DIR || join(homedir(), '.gemini', 'antigravity', 'brain'),
   conversationId = '',
+  allowFallback = true,
 } = {}) {
   let targetId = conversationId ? String(conversationId).trim() : '';
   let filePath = targetId
@@ -63,12 +64,14 @@ export async function readConversationContext({
     try {
       await stat(filePath);
     } catch {
+      if (!allowFallback) return null;
       filePath = '';
       targetId = '';
     }
   }
 
   if (!filePath) {
+    if (!allowFallback) return null;
     const newest = await findNewestTranscript(brainDir);
     if (!newest) return null;
     targetId = newest.conversationId;

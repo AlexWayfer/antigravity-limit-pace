@@ -21873,9 +21873,26 @@ function formatTokens(n) {
   }
   return String(val);
 }
+function isCompactUserInput(content) {
+  const raw = String(content ?? "");
+  const openTag = "<USER_REQUEST>";
+  const closeTag = "</USER_REQUEST>";
+  const openIdx = raw.lastIndexOf(openTag);
+  if (openIdx >= 0) {
+    const rest = raw.slice(openIdx + openTag.length);
+    const closeIdx = rest.indexOf(closeTag);
+    const inner = (closeIdx >= 0 ? rest.slice(0, closeIdx) : rest).trim();
+    return /^\/compact(?:\s|$)/i.test(inner);
+  }
+  return /^\/compact(?:\s|$)/i.test(raw.trim());
+}
 function parseTranscriptContext(jsonlText) {
   if (typeof jsonlText !== "string" || !jsonlText) return null;
   const lines = jsonlText.split(/\r?\n/);
+  let result = null;
+  let sawActivityAfterTokenStep = false;
+  let compactInFlight = false;
+  let sawTerminalSinceCompactCmd = false;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -21885,26 +21902,67 @@ function parseTranscriptContext(jsonlText) {
     } catch {
       continue;
     }
+    if (result) {
+      if (entry?.model) {
+        result.model = String(entry.model);
+        break;
+      }
+      continue;
+    }
+    const type = entry?.type;
+    if (type === "CHECKPOINT" && typeof entry?.output_tokens === "number") {
+      const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
+      result = {
+        model: entry.model ? String(entry.model) : null,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens,
+        currentTokens: outputTokens,
+        updatedAt: entry.created_at || null,
+        justCompacted: !sawActivityAfterTokenStep,
+        compactInFlight
+      };
+      if (result.model) break;
+      continue;
+    }
     const hasTokens = typeof entry?.input_tokens === "number" || typeof entry?.cache_read_tokens === "number";
-    if (entry?.type !== "PLANNER_RESPONSE" && !hasTokens) continue;
-    if (!hasTokens) continue;
-    const inputTokens = Math.max(0, Number(entry.input_tokens) || 0);
-    const cacheReadTokens = Math.max(0, Number(entry.cache_read_tokens) || 0);
-    const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
-    const currentTokens = inputTokens + cacheReadTokens + outputTokens;
-    const model = entry.model ? String(entry.model) : null;
-    const maxTokens = inferModelContextLimit(model);
-    return {
-      model,
-      inputTokens,
-      cacheReadTokens,
-      outputTokens,
-      currentTokens,
-      maxTokens,
-      updatedAt: entry.created_at || null
-    };
+    if ((type === "PLANNER_RESPONSE" || hasTokens) && hasTokens) {
+      const inputTokens = Math.max(0, Number(entry.input_tokens) || 0);
+      const cacheReadTokens = Math.max(0, Number(entry.cache_read_tokens) || 0);
+      const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
+      result = {
+        model: entry.model ? String(entry.model) : null,
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        currentTokens: inputTokens + cacheReadTokens + outputTokens,
+        updatedAt: entry.created_at || null,
+        justCompacted: false,
+        compactInFlight
+      };
+      break;
+    }
+    const status = String(entry?.status ?? "").toUpperCase();
+    const isFailed = type === "ERROR_MESSAGE" || status === "FAILED" || status === "CANCELLED" || status === "CANCELED";
+    if (type === "USER_INPUT") {
+      if (isCompactUserInput(entry?.content)) {
+        if (!sawTerminalSinceCompactCmd) {
+          compactInFlight = true;
+        }
+      } else {
+        sawActivityAfterTokenStep = true;
+        sawTerminalSinceCompactCmd = true;
+      }
+    } else if (isFailed) {
+      sawActivityAfterTokenStep = true;
+      sawTerminalSinceCompactCmd = true;
+    } else if (type === "GENERIC") {
+      sawActivityAfterTokenStep = true;
+    }
   }
-  return null;
+  if (!result) return null;
+  result.maxTokens = inferModelContextLimit(result.model);
+  return result;
 }
 function measureContext(ctx, compactThresholdK = DEFAULT_COMPACT_K) {
   const currentTokens = Math.max(0, Number(ctx?.currentTokens) || 0);
@@ -21927,7 +21985,10 @@ function measureContext(ctx, compactThresholdK = DEFAULT_COMPACT_K) {
     compactPct,
     compactRatioPct: compactTokens > 0 ? Math.round(currentTokens / compactTokens * 100) : null,
     level,
-    conversationId: ctx?.conversationId ?? null
+    conversationId: ctx?.conversationId ?? null,
+    justCompacted: Boolean(ctx?.justCompacted),
+    compactInFlight: Boolean(ctx?.compactInFlight),
+    isBusy: Boolean(ctx?.isBusy)
   };
 }
 
@@ -21972,7 +22033,8 @@ async function findNewestTranscript(brainDir) {
 }
 async function readConversationContext({
   brainDir = process.env.ANTIGRAVITY_BRAIN_DIR || join(homedir(), ".gemini", "antigravity", "brain"),
-  conversationId = ""
+  conversationId = "",
+  allowFallback = true
 } = {}) {
   let targetId = conversationId ? String(conversationId).trim() : "";
   let filePath = targetId ? join(brainDir, targetId, ".system_generated", "logs", "transcript.jsonl") : "";
@@ -21980,11 +22042,13 @@ async function readConversationContext({
     try {
       await stat(filePath);
     } catch {
+      if (!allowFallback) return null;
       filePath = "";
       targetId = "";
     }
   }
   if (!filePath) {
+    if (!allowFallback) return null;
     const newest = await findNewestTranscript(brainDir);
     if (!newest) return null;
     targetId = newest.conversationId;
@@ -22203,10 +22267,125 @@ async function fetchParsedStatus(force = false) {
   });
   return inflightStatus;
 }
+async function fetchLiveTrajectoryInfo(candidates, preferredId = "") {
+  const pinnedEnvId = process.env.ANTIGRAVITY_CONVERSATION_ID || "";
+  for (const candidate of candidates) {
+    try {
+      const res = await postLs(candidate, "GetAllCascadeTrajectories", {});
+      const summaries = res?.trajectorySummaries;
+      if (!summaries || typeof summaries !== "object") return null;
+      if (pinnedEnvId && summaries[pinnedEnvId]) {
+        const st2 = String(summaries[pinnedEnvId]?.status ?? "");
+        return {
+          conversationId: pinnedEnvId,
+          isBusy: Boolean(st2 && st2 !== "CASCADE_RUN_STATUS_IDLE"),
+          fromLive: true
+        };
+      }
+      let bestId = "";
+      let bestTs = -1;
+      for (const [id, item] of Object.entries(summaries)) {
+        const rootId = item?.trajectoryMetadata?.rootConversationId;
+        if (rootId && rootId !== id) continue;
+        const viewStr = item?.annotations?.lastUserViewTime || item?.lastModifiedTime || "";
+        const ts = viewStr ? Date.parse(viewStr) : NaN;
+        const score = Number.isFinite(ts) ? ts : 0;
+        if (score > bestTs) {
+          bestTs = score;
+          bestId = id;
+        }
+      }
+      const activeId = bestId || preferredId;
+      if (!activeId) return null;
+      const entry = summaries[activeId];
+      const st = String(entry?.status ?? "");
+      return {
+        conversationId: activeId,
+        isBusy: Boolean(st && st !== "CASCADE_RUN_STATUS_IDLE"),
+        fromLive: Boolean(entry)
+      };
+    } catch {
+    }
+  }
+  return null;
+}
+async function readActiveContext(candidates) {
+  const fallbackId = await resolveConversationId();
+  const live = candidates.length > 0 ? await fetchLiveTrajectoryInfo(candidates, fallbackId) : null;
+  const conversationId = live?.conversationId || fallbackId;
+  const allowFallback = !live?.fromLive && !process.env.ANTIGRAVITY_CONVERSATION_ID;
+  const ctx = await readConversationContext({ conversationId, allowFallback }).catch(() => null);
+  if (!ctx) return null;
+  return {
+    ...ctx,
+    isBusy: Boolean(live?.isBusy)
+  };
+}
+async function triggerContextCompaction() {
+  const candidates = await candidateConnections();
+  if (candidates.length === 0) {
+    return { ok: false, error: "Waiting for local server connection." };
+  }
+  const fallbackId = await resolveConversationId();
+  const live = await fetchLiveTrajectoryInfo(candidates, fallbackId);
+  const conversationId = live?.conversationId || fallbackId;
+  if (!conversationId) {
+    return { ok: false, error: "No active conversation found." };
+  }
+  if (live?.isBusy) {
+    return { ok: false, error: "Wait for the current turn to finish." };
+  }
+  const allowFallback = !live?.fromLive && !process.env.ANTIGRAVITY_CONVERSATION_ID;
+  const ctx = await readConversationContext({ conversationId, allowFallback }).catch(() => null);
+  const targetId = ctx?.conversationId || conversationId;
+  if (!ctx || ctx.currentTokens <= 0) {
+    return { ok: false, error: "Nothing to compact yet." };
+  }
+  if (ctx.compactInFlight) {
+    return { ok: false, error: "Compaction is already in progress." };
+  }
+  if (ctx.justCompacted) {
+    return { ok: false, error: "Already compacted \xB7 send a message first." };
+  }
+  let lastErr = null;
+  for (const candidate of candidates) {
+    try {
+      let info = { name: "compact" };
+      try {
+        const slashRes = await postLs(candidate, "GetSlashCommands", { cascadeId: targetId });
+        const found = Array.isArray(slashRes?.commands) ? slashRes.commands.find((c) => c?.info?.name === "compact") : null;
+        if (found?.info && typeof found.info === "object") {
+          info = found.info;
+        }
+      } catch {
+      }
+      try {
+        await postLs(candidate, "SendUserCascadeMessage", {
+          cascadeId: targetId,
+          items: [{ item: { slashCommand: { info } } }]
+        });
+      } catch (sendErr) {
+        if (Object.keys(info).length > 1) {
+          await postLs(candidate, "SendUserCascadeMessage", {
+            cascadeId: targetId,
+            items: [{ item: { slashCommand: { info: { name: "compact" } } } }]
+          });
+        } else {
+          throw sendErr;
+        }
+      }
+      return { ok: true, conversationId: targetId };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  return { ok: false, error: formatLsError(lastErr) };
+}
 async function buildSnapshot(force = false, overrideSettings = null) {
   const settings = overrideSettings ?? await loadSettings();
   const now = Date.now();
-  const contextPromise = resolveConversationId().then((conversationId) => readConversationContext({ conversationId })).catch(() => null);
+  const candidates = await candidateConnections();
+  const contextPromise = readActiveContext(candidates).catch(() => null);
   try {
     const [status, context] = await Promise.all([fetchParsedStatus(force), contextPromise]);
     const measured = status.pools.map((p) => measurePool(p, now, settings.threshold));
@@ -22381,6 +22560,32 @@ server.registerTool(
   async (patch) => {
     const saved = await saveSettings(patch);
     return toToolResult(await buildSnapshot(false, saved));
+  }
+);
+server.registerTool(
+  "compact_context",
+  {
+    title: "Compact Conversation Context",
+    description: "Trigger native /compact on the active Antigravity conversation.",
+    inputSchema: {},
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async () => {
+    const compactResult = await triggerContextCompaction();
+    const snap = await buildSnapshot(false);
+    if (compactResult.ok && snap.context) {
+      snap.context = { ...snap.context, compactInFlight: true };
+    }
+    return toToolResult({ ...snap, compactResult });
   }
 );
 var transport = new StdioServerTransport();

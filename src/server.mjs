@@ -240,12 +240,138 @@ async function fetchParsedStatus(force = false) {
   return inflightStatus;
 }
 
+async function fetchLiveTrajectoryInfo(candidates, preferredId = '') {
+  const pinnedEnvId = process.env.ANTIGRAVITY_CONVERSATION_ID || '';
+  for (const candidate of candidates) {
+    try {
+      const res = await postLs(candidate, 'GetAllCascadeTrajectories', {});
+      const summaries = res?.trajectorySummaries;
+      if (!summaries || typeof summaries !== 'object') return null;
+
+      if (pinnedEnvId && summaries[pinnedEnvId]) {
+        const st = String(summaries[pinnedEnvId]?.status ?? '');
+        return {
+          conversationId: pinnedEnvId,
+          isBusy: Boolean(st && st !== 'CASCADE_RUN_STATUS_IDLE'),
+          fromLive: true,
+        };
+      }
+
+      let bestId = '';
+      let bestTs = -1;
+      for (const [id, item] of Object.entries(summaries)) {
+        const rootId = item?.trajectoryMetadata?.rootConversationId;
+        if (rootId && rootId !== id) continue;
+        const viewStr = item?.annotations?.lastUserViewTime || item?.lastModifiedTime || '';
+        const ts = viewStr ? Date.parse(viewStr) : NaN;
+        const score = Number.isFinite(ts) ? ts : 0;
+        if (score > bestTs) {
+          bestTs = score;
+          bestId = id;
+        }
+      }
+
+      const activeId = bestId || preferredId;
+      if (!activeId) return null;
+      const entry = summaries[activeId];
+      const st = String(entry?.status ?? '');
+      return {
+        conversationId: activeId,
+        isBusy: Boolean(st && st !== 'CASCADE_RUN_STATUS_IDLE'),
+        fromLive: Boolean(entry),
+      };
+    } catch {
+      // endpoint unsupported or connection failed — try next or fallback
+    }
+  }
+  return null;
+}
+
+async function readActiveContext(candidates) {
+  const fallbackId = await resolveConversationId();
+  const live = candidates.length > 0 ? await fetchLiveTrajectoryInfo(candidates, fallbackId) : null;
+  const conversationId = live?.conversationId || fallbackId;
+  const allowFallback = !live?.fromLive && !process.env.ANTIGRAVITY_CONVERSATION_ID;
+  const ctx = await readConversationContext({ conversationId, allowFallback }).catch(() => null);
+  if (!ctx) return null;
+  return {
+    ...ctx,
+    isBusy: Boolean(live?.isBusy),
+  };
+}
+
+async function triggerContextCompaction() {
+  const candidates = await candidateConnections();
+  if (candidates.length === 0) {
+    return { ok: false, error: 'Waiting for local server connection.' };
+  }
+  const fallbackId = await resolveConversationId();
+  const live = await fetchLiveTrajectoryInfo(candidates, fallbackId);
+  const conversationId = live?.conversationId || fallbackId;
+  if (!conversationId) {
+    return { ok: false, error: 'No active conversation found.' };
+  }
+  if (live?.isBusy) {
+    return { ok: false, error: 'Wait for the current turn to finish.' };
+  }
+
+  const allowFallback = !live?.fromLive && !process.env.ANTIGRAVITY_CONVERSATION_ID;
+  const ctx = await readConversationContext({ conversationId, allowFallback }).catch(() => null);
+  const targetId = ctx?.conversationId || conversationId;
+  if (!ctx || ctx.currentTokens <= 0) {
+    return { ok: false, error: 'Nothing to compact yet.' };
+  }
+  if (ctx.compactInFlight) {
+    return { ok: false, error: 'Compaction is already in progress.' };
+  }
+  if (ctx.justCompacted) {
+    return { ok: false, error: 'Already compacted · send a message first.' };
+  }
+
+  let lastErr = null;
+  for (const candidate of candidates) {
+    try {
+      let info = { name: 'compact' };
+      try {
+        const slashRes = await postLs(candidate, 'GetSlashCommands', { cascadeId: targetId });
+        const found = Array.isArray(slashRes?.commands)
+          ? slashRes.commands.find((c) => c?.info?.name === 'compact')
+          : null;
+        if (found?.info && typeof found.info === 'object') {
+          info = found.info;
+        }
+      } catch {
+        // fallback to minimal info
+      }
+
+      try {
+        await postLs(candidate, 'SendUserCascadeMessage', {
+          cascadeId: targetId,
+          items: [{ item: { slashCommand: { info } } }],
+        });
+      } catch (sendErr) {
+        if (Object.keys(info).length > 1) {
+          await postLs(candidate, 'SendUserCascadeMessage', {
+            cascadeId: targetId,
+            items: [{ item: { slashCommand: { info: { name: 'compact' } } } }],
+          });
+        } else {
+          throw sendErr;
+        }
+      }
+      return { ok: true, conversationId: targetId };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  return { ok: false, error: formatLsError(lastErr) };
+}
+
 async function buildSnapshot(force = false, overrideSettings = null) {
   const settings = overrideSettings ?? (await loadSettings());
   const now = Date.now();
-  const contextPromise = resolveConversationId()
-    .then((conversationId) => readConversationContext({ conversationId }))
-    .catch(() => null);
+  const candidates = await candidateConnections();
+  const contextPromise = readActiveContext(candidates).catch(() => null);
 
   try {
     const [status, context] = await Promise.all([fetchParsedStatus(force), contextPromise]);
@@ -434,6 +560,33 @@ server.registerTool(
   async (patch) => {
     const saved = await saveSettings(patch);
     return toToolResult(await buildSnapshot(false, saved));
+  },
+);
+
+server.registerTool(
+  'compact_context',
+  {
+    title: 'Compact Conversation Context',
+    description: 'Trigger native /compact on the active Antigravity conversation.',
+    inputSchema: {},
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ['app'],
+      },
+    },
+  },
+  async () => {
+    const compactResult = await triggerContextCompaction();
+    const snap = await buildSnapshot(false);
+    if (compactResult.ok && snap.context) {
+      snap.context = { ...snap.context, compactInFlight: true };
+    }
+    return toToolResult({ ...snap, compactResult });
   },
 );
 

@@ -206,6 +206,75 @@
         font-weight: 500;
       }
 
+      .forecast.ok {
+        color: var(--ok);
+      }
+
+      .ctx-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-right: -4px;
+      }
+
+      .ctx-btn {
+        position: relative;
+        width: 22px;
+        height: 22px;
+        border-radius: 5px;
+      }
+
+      .ctx-btn.disabled {
+        opacity: 0.42;
+        cursor: default;
+      }
+
+      .ctx-btn.disabled:hover {
+        color: var(--fg-2);
+        background: transparent;
+      }
+
+      .ctx-btn.done {
+        color: var(--ok);
+        opacity: 0.85;
+      }
+
+      .ctx-btn.done:hover {
+        color: var(--ok);
+      }
+
+      .ctx-btn.err {
+        color: var(--danger);
+        opacity: 1;
+      }
+
+      .ctx-btn[data-tip]::after {
+        content: attr(data-tip);
+        position: absolute;
+        right: 0;
+        bottom: calc(100% + 6px);
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: var(--fg);
+        color: var(--bg);
+        font-size: 11px;
+        font-weight: 500;
+        line-height: 1.25;
+        white-space: nowrap;
+        pointer-events: none;
+        opacity: 0;
+        transform: translateY(2px);
+        transition: opacity 0.12s ease, transform 0.12s ease;
+        z-index: 20;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+      }
+
+      .ctx-btn[data-tip]:hover::after,
+      .ctx-btn[data-tip]:focus-visible::after {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
       .figures {
         font-size: 13px;
       }

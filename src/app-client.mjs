@@ -23,6 +23,11 @@ const app = new App({ name: 'Limit Pace', version: '0.1.0' }, {});
 let snapshot = null;
 let settingsOpen = false;
 let refreshing = false;
+let compacting = false;
+let compactWatchUntil = 0;
+let compactWatchTimer = null;
+let compactError = '';
+let compactErrorTimer = null;
 
 const headerEl = document.getElementById('header-slot');
 const settingsEl = document.getElementById('settings-slot');
@@ -203,6 +208,53 @@ function renderSettings() {
   `;
 }
 
+function renderCompactButton(cm) {
+  const inFlight = compacting || cm.compactInFlight || Date.now() < compactWatchUntil;
+  let blocked = false;
+  let btnCls = 'icon-btn ctx-btn';
+  let tip = 'Compact context now';
+  let iconHtml = `
+    <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4.5 2.5L8 6l3.5-3.5"/>
+      <path d="M3 8h10"/>
+      <path d="M4.5 13.5L8 10l3.5 3.5"/>
+    </svg>
+  `;
+
+  if (compactError) {
+    btnCls += ' err';
+    tip = compactError;
+  } else if (inFlight) {
+    blocked = true;
+    tip = 'Compacting context…';
+    iconHtml = `<span class="spinner" aria-hidden="true"></span>`;
+  } else if (cm.justCompacted) {
+    blocked = true;
+    btnCls += ' disabled done';
+    tip = 'Already compacted · send a message first';
+    iconHtml = `
+      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3.5 8.5l3 3 6-6.5"/>
+      </svg>
+    `;
+  } else if (cm.isBusy) {
+    blocked = true;
+    btnCls += ' disabled';
+    tip = 'Wait for the current turn to finish';
+  } else if (cm.currentTokens <= 0) {
+    blocked = true;
+    btnCls += ' disabled';
+    tip = 'Nothing to compact yet';
+  }
+
+  return (
+    `<button type="button" class="${btnCls}" data-action="compact-context"` +
+    ` aria-disabled="${blocked ? 'true' : 'false'}" aria-label="${esc(tip)}" data-tip="${esc(tip)}">` +
+    iconHtml +
+    `</button>`
+  );
+}
+
 function renderContextSection(s) {
   if (!s.showContext || !snapshot?.context) return '';
   const cm = measureContext(snapshot.context, s.contextCompactK);
@@ -228,7 +280,9 @@ function renderContextSection(s) {
     cm.compactTokens > 0 ? `<span class="sub">Compact ~${esc(formatTokens(cm.compactTokens))}</span>` : '';
 
   let compactStatusHtml = '';
-  if (cm.compactRatioPct !== null) {
+  if (cm.justCompacted) {
+    compactStatusHtml = `<span class="forecast ok">Compacted</span>`;
+  } else if (cm.compactRatioPct !== null) {
     const ratioCls =
       cm.compactRatioPct >= 100 ? 'danger' : cm.compactRatioPct >= 80 ? 'sub' : 'muted';
     compactStatusHtml = `<span class="forecast ${ratioCls}">${cm.compactRatioPct}% of compact</span>`;
@@ -243,7 +297,10 @@ function renderContextSection(s) {
             <span class="label">Context</span>
             <span class="win-pill" title="${esc(cm.model || cm.familyLabel)}">${esc(cm.familyLabel)}</span>
           </div>
-          ${compactHeaderHtml}
+          <div class="ctx-right">
+            ${compactHeaderHtml}
+            ${renderCompactButton(cm)}
+          </div>
         </div>
         ${barHtml}
         <div class="row bottom-row">
@@ -385,6 +442,73 @@ async function updateSetting(patch) {
   }
 }
 
+function stopCompactWatch() {
+  compactWatchUntil = 0;
+  if (compactWatchTimer) {
+    clearInterval(compactWatchTimer);
+    compactWatchTimer = null;
+  }
+}
+
+function startCompactWatch(initialTokens) {
+  stopCompactWatch();
+  compactWatchUntil = Date.now() + 30_000;
+  compactWatchTimer = setInterval(async () => {
+    if (Date.now() >= compactWatchUntil) {
+      stopCompactWatch();
+      renderMetrics();
+      return;
+    }
+    await refreshData(false);
+    const ctx = snapshot?.context;
+    if (ctx?.justCompacted || (ctx && ctx.currentTokens < initialTokens && !ctx.compactInFlight)) {
+      stopCompactWatch();
+      renderMetrics();
+    }
+  }, 2_500);
+}
+
+function showCompactError(msg) {
+  compactError = msg;
+  if (compactErrorTimer) clearTimeout(compactErrorTimer);
+  compactErrorTimer = setTimeout(() => {
+    compactError = '';
+    compactErrorTimer = null;
+    renderMetrics();
+  }, 4_000);
+  renderMetrics();
+}
+
+async function runCompactContext() {
+  if (compacting || Date.now() < compactWatchUntil) return;
+  const initialTokens = snapshot?.context?.currentTokens ?? 0;
+  compacting = true;
+  compactError = '';
+  renderMetrics();
+
+  try {
+    const res = await app.callServerTool({
+      name: 'compact_context',
+      arguments: {},
+    });
+    if (!res?.isError && res?.structuredContent) {
+      snapshot = res.structuredContent;
+    }
+    const cr = res?.structuredContent?.compactResult;
+    if (cr?.ok) {
+      compacting = false;
+      startCompactWatch(initialTokens);
+      renderMetrics();
+    } else {
+      compacting = false;
+      showCompactError(cr?.error || 'Compact failed');
+    }
+  } catch (err) {
+    compacting = false;
+    showCompactError(err?.message || 'Compact failed');
+  }
+}
+
 document.addEventListener('click', (e) => {
   const actionBtn = e.target.closest('[data-action]');
   if (actionBtn) {
@@ -396,6 +520,9 @@ document.addEventListener('click', (e) => {
       settingsOpen = !settingsOpen;
       renderHeader();
       renderSettings();
+    } else if (act === 'compact-context') {
+      if (actionBtn.getAttribute('aria-disabled') === 'true') return;
+      void runCompactContext();
     }
     return;
   }

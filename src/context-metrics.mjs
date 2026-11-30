@@ -37,12 +37,32 @@ export function formatTokens(n) {
   return String(val);
 }
 
+function isCompactUserInput(content) {
+  const raw = String(content ?? '');
+  const openTag = '<USER_REQUEST>';
+  const closeTag = '</USER_REQUEST>';
+  const openIdx = raw.lastIndexOf(openTag);
+  if (openIdx >= 0) {
+    const rest = raw.slice(openIdx + openTag.length);
+    const closeIdx = rest.indexOf(closeTag);
+    const inner = (closeIdx >= 0 ? rest.slice(0, closeIdx) : rest).trim();
+    return /^\/compact(?:\s|$)/i.test(inner);
+  }
+  return /^\/compact(?:\s|$)/i.test(raw.trim());
+}
+
 /**
- * Extract the latest PLANNER_RESPONSE token usage from transcript.jsonl text.
+ * Extract the latest PLANNER_RESPONSE or CHECKPOINT token usage from transcript.jsonl text.
  */
 export function parseTranscriptContext(jsonlText) {
   if (typeof jsonlText !== 'string' || !jsonlText) return null;
   const lines = jsonlText.split(/\r?\n/);
+
+  let result = null;
+  let sawActivityAfterTokenStep = false;
+  let compactInFlight = false;
+  let sawTerminalSinceCompactCmd = false;
+
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -52,29 +72,78 @@ export function parseTranscriptContext(jsonlText) {
     } catch {
       continue;
     }
+
+    if (result) {
+      if (entry?.model) {
+        result.model = String(entry.model);
+        break;
+      }
+      continue;
+    }
+
+    const type = entry?.type;
+    if (type === 'CHECKPOINT' && typeof entry?.output_tokens === 'number') {
+      const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
+      result = {
+        model: entry.model ? String(entry.model) : null,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens,
+        currentTokens: outputTokens,
+        updatedAt: entry.created_at || null,
+        justCompacted: !sawActivityAfterTokenStep,
+        compactInFlight,
+      };
+      if (result.model) break;
+      continue;
+    }
+
     const hasTokens =
       typeof entry?.input_tokens === 'number' || typeof entry?.cache_read_tokens === 'number';
-    if (entry?.type !== 'PLANNER_RESPONSE' && !hasTokens) continue;
-    if (!hasTokens) continue;
+    if ((type === 'PLANNER_RESPONSE' || hasTokens) && hasTokens) {
+      const inputTokens = Math.max(0, Number(entry.input_tokens) || 0);
+      const cacheReadTokens = Math.max(0, Number(entry.cache_read_tokens) || 0);
+      const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
+      result = {
+        model: entry.model ? String(entry.model) : null,
+        inputTokens,
+        cacheReadTokens,
+        outputTokens,
+        currentTokens: inputTokens + cacheReadTokens + outputTokens,
+        updatedAt: entry.created_at || null,
+        justCompacted: false,
+        compactInFlight,
+      };
+      break;
+    }
 
-    const inputTokens = Math.max(0, Number(entry.input_tokens) || 0);
-    const cacheReadTokens = Math.max(0, Number(entry.cache_read_tokens) || 0);
-    const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
-    const currentTokens = inputTokens + cacheReadTokens + outputTokens;
-    const model = entry.model ? String(entry.model) : null;
-    const maxTokens = inferModelContextLimit(model);
+    const status = String(entry?.status ?? '').toUpperCase();
+    const isFailed =
+      type === 'ERROR_MESSAGE' ||
+      status === 'FAILED' ||
+      status === 'CANCELLED' ||
+      status === 'CANCELED';
 
-    return {
-      model,
-      inputTokens,
-      cacheReadTokens,
-      outputTokens,
-      currentTokens,
-      maxTokens,
-      updatedAt: entry.created_at || null,
-    };
+    if (type === 'USER_INPUT') {
+      if (isCompactUserInput(entry?.content)) {
+        if (!sawTerminalSinceCompactCmd) {
+          compactInFlight = true;
+        }
+      } else {
+        sawActivityAfterTokenStep = true;
+        sawTerminalSinceCompactCmd = true;
+      }
+    } else if (isFailed) {
+      sawActivityAfterTokenStep = true;
+      sawTerminalSinceCompactCmd = true;
+    } else if (type === 'GENERIC') {
+      sawActivityAfterTokenStep = true;
+    }
   }
-  return null;
+
+  if (!result) return null;
+  result.maxTokens = inferModelContextLimit(result.model);
+  return result;
 }
 
 /**
@@ -107,5 +176,8 @@ export function measureContext(ctx, compactThresholdK = DEFAULT_COMPACT_K) {
     compactRatioPct: compactTokens > 0 ? Math.round((currentTokens / compactTokens) * 100) : null,
     level,
     conversationId: ctx?.conversationId ?? null,
+    justCompacted: Boolean(ctx?.justCompacted),
+    compactInFlight: Boolean(ctx?.compactInFlight),
+    isBusy: Boolean(ctx?.isBusy),
   };
 }

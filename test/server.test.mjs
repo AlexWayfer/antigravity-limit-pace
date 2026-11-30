@@ -307,21 +307,59 @@ test('includes active conversation context in snapshot and persists context sett
     'utf8',
   );
 
+  let cascadeStatus = 'CASCADE_RUN_STATUS_IDLE';
+  const sentMessages = [];
+
   const mockLs = http.createServer((req, res) => {
-    if (req.method === 'POST' && req.headers['x-codeium-csrf-token'] === 'test-csrf') {
-      if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(fixtureJson);
-        return;
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      if (req.method === 'POST' && req.headers['x-codeium-csrf-token'] === 'test-csrf') {
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(fixtureJson);
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(summaryJson);
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              trajectorySummaries: {
+                [convId]: { status: cascadeStatus, lastModifiedTime: '2026-11-30T08:00:00Z' },
+              },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetSlashCommands') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              commands: [
+                {
+                  info: { name: 'compact', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'collapse_all' },
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage') {
+          sentMessages.push(JSON.parse(rawBody));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+          return;
+        }
       }
-      if (req.url === '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(summaryJson);
-        return;
-      }
-    }
-    res.writeHead(403);
-    res.end('forbidden');
+      res.writeHead(403);
+      res.end('forbidden');
+    });
   });
 
   await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
@@ -347,7 +385,28 @@ test('includes active conversation context in snapshot and persists context sett
     const res = await client.callTool({ name: 'open_limit_pace', arguments: {} });
     assert.equal(res.structuredContent?.context?.currentTokens, 44500);
     assert.equal(res.structuredContent?.context?.maxTokens, 1_000_000);
+    assert.equal(res.structuredContent?.context?.isBusy, false);
     assert.match(res.content?.[0]?.text || '', /Context \(Gemini\): 44\.5K \/ 1M/);
+
+    // Busy turn blocks compact_context
+    cascadeStatus = 'CASCADE_RUN_STATUS_RUNNING';
+    const blockedBusy = await client.callTool({ name: 'compact_context', arguments: {} });
+    assert.equal(blockedBusy.structuredContent?.compactResult?.ok, false);
+    assert.match(blockedBusy.structuredContent?.compactResult?.error || '', /Wait for the current turn/);
+    assert.equal(sentMessages.length, 0);
+
+    // Idle turn dispatches native slashCommand compact via SendUserCascadeMessage
+    cascadeStatus = 'CASCADE_RUN_STATUS_IDLE';
+    const compacted = await client.callTool({ name: 'compact_context', arguments: {} });
+    assert.equal(compacted.structuredContent?.compactResult?.ok, true);
+    assert.equal(compacted.structuredContent?.context?.compactInFlight, true);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].cascadeId, convId);
+    assert.deepEqual(sentMessages[0].items?.[0]?.item?.slashCommand?.info, {
+      name: 'compact',
+      type: 'SLASH_COMMAND_TYPE_SYSTEM',
+      icon: 'collapse_all',
+    });
 
     const saved = await client.callTool({
       name: 'save_settings',

@@ -54,6 +54,72 @@ test('parseTranscriptContext extracts latest PLANNER_RESPONSE token totals', () 
   assert.equal(parsed.outputTokens, 1_000);
   assert.equal(parsed.currentTokens, 43_500);
   assert.equal(parsed.maxTokens, 1_000_000);
+  assert.equal(parsed.justCompacted, false);
+  assert.equal(parsed.compactInFlight, false);
+});
+
+test('parseTranscriptContext detects CHECKPOINT compaction and resets justCompacted after new turn', () => {
+  const compactedJsonl = [
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-medium',
+      input_tokens: 10_000,
+      cache_read_tokens: 180_000,
+      output_tokens: 1_200,
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+    }),
+    JSON.stringify({
+      step_index: 3,
+      type: 'CHECKPOINT',
+      status: 'DONE',
+      output_tokens: 9_400,
+    }),
+  ].join('\n');
+
+  const afterCompact = parseTranscriptContext(compactedJsonl);
+  assert.equal(afterCompact.model, 'gemini-4-carbon-medium');
+  assert.equal(afterCompact.currentTokens, 9_400);
+  assert.equal(afterCompact.justCompacted, true);
+  assert.equal(afterCompact.compactInFlight, false);
+
+  const inFlightJsonl = [
+    JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-medium',
+      input_tokens: 5_000,
+      cache_read_tokens: 80_000,
+      output_tokens: 600,
+    }),
+    JSON.stringify({
+      step_index: 2,
+      type: 'USER_INPUT',
+      content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>',
+    }),
+  ].join('\n');
+
+  const inFlight = parseTranscriptContext(inFlightJsonl);
+  assert.equal(inFlight.currentTokens, 85_600);
+  assert.equal(inFlight.compactInFlight, true);
+  assert.equal(inFlight.justCompacted, false);
+
+  const resumedJsonl = [
+    compactedJsonl,
+    JSON.stringify({
+      step_index: 4,
+      type: 'USER_INPUT',
+      content: '<CONTEXT_SUMMARY>sum</CONTEXT_SUMMARY>\n<USER_REQUEST>\nNext task\n</USER_REQUEST>',
+    }),
+  ].join('\n');
+
+  const resumed = parseTranscriptContext(resumedJsonl);
+  assert.equal(resumed.currentTokens, 9_400);
+  assert.equal(resumed.justCompacted, false);
 });
 
 test('measureContext computes percentages, compact tick, and warning levels', () => {
