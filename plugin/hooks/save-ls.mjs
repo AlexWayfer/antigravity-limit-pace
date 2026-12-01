@@ -37,45 +37,80 @@ function readHookStdin(timeoutMs = 150) {
   });
 }
 
-function writeConnState(targetPath, { conversationId, isOpenCall }) {
+function readJsonSafe(targetPath) {
   try {
-    let prev = null;
-    try {
-      prev = JSON.parse(readFileSync(targetPath, 'utf8'));
-    } catch {
-      // file missing or unreadable
-    }
-    const nextAddress = address || prev?.address || '';
-    const nextToken = token || prev?.token || '';
-    if (!nextAddress || !nextToken) return;
-
-    const nextConv = conversationId || prev?.conversationId || '';
-    const unchanged =
-      !isOpenCall &&
-      prev?.address === nextAddress &&
-      prev?.token === nextToken &&
-      prev?.conversationId === nextConv;
-    if (unchanged) return;
-
-    const now = Date.now();
-    const payload = {
-      address: nextAddress,
-      token: nextToken,
-      ...(nextConv ? { conversationId: nextConv } : {}),
-      ...(isOpenCall && conversationId
-        ? { lastOpenConversationId: conversationId, lastOpenAt: now }
-        : prev?.lastOpenConversationId
-          ? { lastOpenConversationId: prev.lastOpenConversationId, lastOpenAt: prev.lastOpenAt || 0 }
-          : {}),
-      updatedAt: now,
-    };
-
-    mkdirSync(dirname(targetPath), { recursive: true });
-    const tmp = `${targetPath}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(payload), 'utf8');
-    renameSync(tmp, targetPath);
+    return JSON.parse(readFileSync(targetPath, 'utf8'));
   } catch {
-    // non-fatal
+    return null;
+  }
+}
+
+function syncHookState(targetPaths, { conversationId, isOpenCall }) {
+  let bestConn = null;
+  let bestMeta = null;
+
+  for (const targetPath of targetPaths) {
+    const parsed = readJsonSafe(targetPath);
+    if (!parsed) continue;
+    const connRank = Number(parsed.connUpdatedAt ?? parsed.updatedAt ?? 0);
+    if (
+      parsed.address &&
+      parsed.token &&
+      (!bestConn || connRank >= Number(bestConn.connUpdatedAt ?? bestConn.updatedAt ?? 0))
+    ) {
+      bestConn = parsed;
+    }
+    if (!bestMeta || Number(parsed.updatedAt || 0) >= Number(bestMeta.updatedAt || 0)) {
+      bestMeta = parsed;
+    }
+  }
+
+  const now = Date.now();
+  const hasEnvConn = Boolean(address && token);
+  const nextAddress = hasEnvConn ? address : bestConn?.address || '';
+  const nextToken = hasEnvConn ? token : bestConn?.token || '';
+  const nextConnUpdatedAt = hasEnvConn
+    ? now
+    : bestConn
+      ? Number(bestConn.connUpdatedAt ?? bestConn.updatedAt ?? 0)
+      : 0;
+
+  const nextConv = conversationId || bestMeta?.conversationId || '';
+  if (!nextAddress && !nextConv) return;
+
+  const nextLastOpenConv =
+    isOpenCall && conversationId ? conversationId : bestMeta?.lastOpenConversationId || '';
+  const nextLastOpenAt =
+    isOpenCall && conversationId ? now : Number(bestMeta?.lastOpenAt || 0);
+
+  for (const targetPath of targetPaths) {
+    try {
+      const prev = readJsonSafe(targetPath);
+      const unchanged =
+        !isOpenCall &&
+        (prev?.address || '') === nextAddress &&
+        (prev?.token || '') === nextToken &&
+        (prev?.conversationId || '') === nextConv;
+      if (unchanged) continue;
+
+      const payload = {
+        ...(nextAddress && nextToken
+          ? { address: nextAddress, token: nextToken, connUpdatedAt: nextConnUpdatedAt }
+          : {}),
+        ...(nextConv ? { conversationId: nextConv } : {}),
+        ...(nextLastOpenConv
+          ? { lastOpenConversationId: nextLastOpenConv, lastOpenAt: nextLastOpenAt }
+          : {}),
+        updatedAt: now,
+      };
+
+      mkdirSync(dirname(targetPath), { recursive: true });
+      const tmp = `${targetPath}.${process.pid}.${now}.tmp`;
+      writeFileSync(tmp, JSON.stringify(payload), 'utf8');
+      renameSync(tmp, targetPath);
+    } catch {
+      // non-fatal
+    }
   }
 }
 
@@ -93,10 +128,11 @@ const isOpenCall = /open_limit_pace$/i.test(rawToolName);
 const isPreToolUse = Boolean(hookInput?.toolCall);
 
 if ((address && token) || conversationId) {
-  writeConnState(join(pluginRoot, '.runtime', 'ls-conn.json'), { conversationId, isOpenCall });
+  const targets = new Set([join(pluginRoot, '.runtime', 'ls-conn.json')]);
   if (process.env.PLUGIN_DATA) {
-    writeConnState(join(process.env.PLUGIN_DATA, 'ls-conn.json'), { conversationId, isOpenCall });
+    targets.add(join(process.env.PLUGIN_DATA, 'ls-conn.json'));
   }
+  syncHookState([...targets], { conversationId, isOpenCall });
 }
 
 const out = isPreToolUse ? '{"decision":"allow"}\n' : '{}\n';

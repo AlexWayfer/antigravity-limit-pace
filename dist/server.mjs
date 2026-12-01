@@ -22114,13 +22114,24 @@ async function candidateConnections() {
     list.push({ source, address, token });
   };
   pushUnique("env", process.env.ANTIGRAVITY_LS_ADDRESS, process.env.ANTIGRAVITY_CSRF_TOKEN);
+  const fileEntries = [];
   for (const connPath of [RUNTIME_CONN_FILE, join2(DATA_DIR, "ls-conn.json")]) {
     if (!existsSync(connPath)) continue;
     try {
       const parsed = JSON.parse(await readFile2(connPath, "utf8"));
-      pushUnique("file", parsed?.address, parsed?.token);
+      if (parsed?.address && parsed?.token) {
+        fileEntries.push({
+          address: parsed.address,
+          token: parsed.token,
+          rank: Number(parsed.connUpdatedAt ?? parsed.updatedAt ?? 0)
+        });
+      }
     } catch {
     }
+  }
+  fileEntries.sort((a, b) => b.rank - a.rank);
+  for (const entry of fileEntries) {
+    pushUnique("file", entry.address, entry.token);
   }
   return list;
 }
@@ -22201,7 +22212,7 @@ function isConnRefused(err) {
 }
 function formatLsError(err) {
   if (isConnRefused(err)) {
-    return "Server restarted \xB7 send any message in chat to resync.";
+    return "Server restarted \xB7 waiting for Limit Pace Sync sidecar\u2026";
   }
   const msg = String(err?.message || "").trim();
   return msg || String(err?.name || err || "Failed to reach Antigravity Language Server");
@@ -22237,7 +22248,7 @@ async function fetchParsedStatus(force = false) {
   inflightStatus = (async () => {
     const candidates = await candidateConnections();
     if (candidates.length === 0) {
-      const noConn = new Error("Waiting for first chat message to connect to local server.");
+      const noConn = new Error("Waiting for Limit Pace Sync sidecar to connect to local server.");
       noConn.waitingForSync = true;
       throw noConn;
     }
@@ -22482,6 +22493,9 @@ function summaryText(snap) {
   }
   const visible = filterPools(snap.measured, snap.settings);
   const lines = [];
+  if (!snap.ok && snap.error) {
+    lines.push(`Status: Offline (cached) \u2014 ${snap.error}`);
+  }
   if (snap.plan) lines.push(`Plan: ${snap.plan}`);
   for (const m of visible) {
     const figs = formatFigures(m, snap.settings.figures);

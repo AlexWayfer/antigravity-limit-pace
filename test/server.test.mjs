@@ -612,3 +612,187 @@ test('isolates parallel chats via hook stdin + explicit conversationId, and uses
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('ls_sync sidecar syncs live LS credentials on startup and hooks without LS env vars do not clobber them', async () => {
+  const { cp, mkdir, writeFile } = await import('node:fs/promises');
+  const { execFile, spawn } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const execFileAsync = promisify(execFile);
+
+  const fixtureJson = await readFile(REAL_FIXTURE, 'utf8');
+  const summaryJson = await readFile(SUMMARY_FIXTURE, 'utf8');
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'limit-pace-sidecar-'));
+  const tmpAppData = join(tmpRoot, 'appdata');
+  const tmpPluginRoot = join(tmpRoot, 'plugin');
+  const tmpPluginData = join(tmpAppData, 'plugin_data', 'limit-pace');
+
+  // 1. Validate sidecar.json manifest (headless, restart_policy: always)
+  const sidecarJsonPath = join(ROOT, 'plugin', 'sidecars', 'ls_sync', 'sidecar.json');
+  const sidecarMainPath = join(ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs');
+  const sidecarCfg = JSON.parse(await readFile(sidecarJsonPath, 'utf8'));
+  assert.equal(sidecarCfg.command, 'node');
+  assert.deepEqual(sidecarCfg.args, ['main.mjs']);
+  assert.equal(sidecarCfg.restart_policy, 'always');
+  assert.equal(sidecarCfg.has_web_ui, false);
+
+  // Prepare isolated installed plugin layout with stale port in BOTH .runtime and plugin_data
+  const deadServer = http.createServer();
+  await new Promise((resolve) => deadServer.listen(0, '127.0.0.1', resolve));
+  const deadPort = deadServer.address().port;
+  await new Promise((resolve) => deadServer.close(resolve));
+
+  await mkdir(join(tmpPluginRoot, '.runtime'), { recursive: true });
+  await mkdir(join(tmpPluginRoot, 'hooks'), { recursive: true });
+  await mkdir(join(tmpPluginRoot, 'sidecars', 'ls_sync'), { recursive: true });
+  await mkdir(tmpPluginData, { recursive: true });
+
+  await cp(join(ROOT, 'plugin', 'hooks', 'save-ls.mjs'), join(tmpPluginRoot, 'hooks', 'save-ls.mjs'));
+  await cp(sidecarJsonPath, join(tmpPluginRoot, 'sidecars', 'ls_sync', 'sidecar.json'));
+  await cp(sidecarMainPath, join(tmpPluginRoot, 'sidecars', 'ls_sync', 'main.mjs'));
+
+  const stalePayload = {
+    address: `localhost:${deadPort}`,
+    token: 'stale-csrf',
+    connUpdatedAt: 1000,
+    conversationId: 'conv-prev',
+    lastOpenConversationId: 'conv-prev',
+    lastOpenAt: 900,
+    updatedAt: 1000,
+  };
+  await writeFile(join(tmpPluginRoot, '.runtime', 'ls-conn.json'), JSON.stringify(stalePayload), 'utf8');
+  await writeFile(join(tmpPluginData, 'ls-conn.json'), JSON.stringify(stalePayload), 'utf8');
+  await writeFile(
+    join(tmpPluginData, 'last-status.json'),
+    JSON.stringify({
+      plan: 'Google AI Ultra',
+      fetchedAt: Date.now() - 1800_000,
+      pools: [
+        {
+          key: 'gemini-5h',
+          visibilityKey: 'gemini',
+          label: 'Gemini',
+          windowKind: '5h',
+          remainingFraction: 1,
+          resetTime: new Date(Date.now() + 3600_000).toISOString(),
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  // Start new live Language Server (simulating Antigravity restart on a new port)
+  const liveLs = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.headers['x-codeium-csrf-token'] === 'live-csrf') {
+      if (req.url === '/exa.language_server_pb.LanguageServerService/GetUserStatus') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(fixtureJson);
+        return;
+      }
+      if (req.url === '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(summaryJson);
+        return;
+      }
+    }
+    res.writeHead(403);
+    res.end('forbidden');
+  });
+  await new Promise((resolve) => liveLs.listen(0, '127.0.0.1', resolve));
+  const livePort = liveLs.address().port;
+
+  const cleanBaseEnv = { ...process.env };
+  delete cleanBaseEnv.ANTIGRAVITY_LS_ADDRESS;
+  delete cleanBaseEnv.ANTIGRAVITY_CSRF_TOKEN;
+  delete cleanBaseEnv.ANTIGRAVITY_CONVERSATION_ID;
+  delete cleanBaseEnv.PLUGIN_ROOT;
+  delete cleanBaseEnv.PLUGIN_DATA;
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(ROOT, 'dist', 'server.mjs')],
+    env: {
+      ...cleanBaseEnv,
+      PLUGIN_ROOT: tmpPluginRoot,
+      PLUGIN_DATA: tmpPluginData,
+    },
+  });
+  const client = new Client({ name: 'test-sidecar-resync', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    // 2. Before sidecar runs: offline error references Limit Pace Sync sidecar (not false "send any message in chat"),
+    // and summaryText explicitly flags cached offline state instead of looking live.
+    const beforeSync = await client.callTool({ name: 'open_limit_pace', arguments: {} });
+    assert.equal(beforeSync.structuredContent?.ok, false);
+    assert.match(String(beforeSync.structuredContent?.error || ''), /Limit Pace Sync/i);
+    assert.ok(
+      !/send any message in chat/i.test(String(beforeSync.structuredContent?.error || '')),
+      `Should not claim chat messages resync LS: ${beforeSync.structuredContent?.error}`,
+    );
+    assert.match(String(beforeSync.content?.[0]?.text || ''), /Offline/i);
+
+    // 3. Simulate Antigravity launching ls_sync sidecar with live ANTIGRAVITY_LS_ADDRESS + ANTIGRAVITY_CSRF_TOKEN
+    await execFileAsync(process.execPath, ['main.mjs', '--once'], {
+      cwd: join(tmpPluginRoot, 'sidecars', 'ls_sync'),
+      env: {
+        ...cleanBaseEnv,
+        ANTIGRAVITY_APP_DATA_DIR: tmpAppData,
+        ANTIGRAVITY_LS_ADDRESS: `localhost:${livePort}`,
+        ANTIGRAVITY_CSRF_TOKEN: 'live-csrf',
+      },
+    });
+
+    const syncedConn = JSON.parse(await readFile(join(tmpPluginRoot, '.runtime', 'ls-conn.json'), 'utf8'));
+    assert.equal(syncedConn.address, `localhost:${livePort}`);
+    assert.equal(syncedConn.token, 'live-csrf');
+    assert.equal(syncedConn.conversationId, 'conv-prev');
+
+    // 4. Simulate real Antigravity hook run (NO ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN in env!)
+    // Even if plugin_data had a stale file before, hook must NOT resurrect deadPort ahead of livePort.
+    await writeFile(
+      join(tmpPluginData, 'ls-conn.json'),
+      JSON.stringify({ ...stalePayload, updatedAt: Date.now() - 500 }),
+      'utf8',
+    );
+
+    await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [join(tmpPluginRoot, 'hooks', 'save-ls.mjs')], {
+        env: {
+          ...cleanBaseEnv,
+          PLUGIN_ROOT: tmpPluginRoot,
+          PLUGIN_DATA: tmpPluginData,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      child.on('error', reject);
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`hook exit ${code}`))));
+      child.stdin.end(
+        JSON.stringify({
+          conversationId: 'conv-new',
+          toolCall: {
+            id: 'toolu_02',
+            name: 'mcp_limit-pace_limit-pace_open_limit_pace',
+            args: {},
+          },
+        }),
+      );
+    });
+
+    const dataConnAfterHook = JSON.parse(await readFile(join(tmpPluginData, 'ls-conn.json'), 'utf8'));
+    assert.equal(dataConnAfterHook.address, `localhost:${livePort}`);
+    assert.equal(dataConnAfterHook.token, 'live-csrf');
+    assert.equal(dataConnAfterHook.conversationId, 'conv-new');
+    assert.equal(dataConnAfterHook.lastOpenConversationId, 'conv-new');
+
+    // 5. Refresh immediately connects to live LS without needing any chat-supplied credentials
+    const afterSync = await client.callTool({ name: 'refresh_limits', arguments: { force: true } });
+    assert.equal(afterSync.structuredContent?.ok, true);
+    assert.equal(afterSync.structuredContent?.plan, 'Google AI Ultra');
+    assert.ok(!/Offline/i.test(String(afterSync.content?.[0]?.text || '')));
+  } finally {
+    await client.close().catch(() => {});
+    liveLs.close();
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

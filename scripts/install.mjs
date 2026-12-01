@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -60,6 +61,7 @@ function lsrpc(method, payload = {}) {
 // 1. Copy plugin files to ~/.gemini/config/plugins/limit-pace
 await mkdir(join(TARGET_DIR, 'dist'), { recursive: true });
 await mkdir(join(TARGET_DIR, 'hooks'), { recursive: true });
+await mkdir(join(TARGET_DIR, 'sidecars', 'ls_sync'), { recursive: true });
 await mkdir(join(TARGET_DIR, 'assets'), { recursive: true });
 await mkdir(join(TARGET_DIR, 'src'), { recursive: true });
 await mkdir(join(TARGET_DIR, 'test'), { recursive: true });
@@ -69,42 +71,65 @@ for (const name of ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md']
   await cp(join(BUILD_ROOT, 'plugin', name), join(TARGET_DIR, name), { force: true });
 }
 await cp(join(BUILD_ROOT, 'plugin', 'hooks', 'save-ls.mjs'), join(TARGET_DIR, 'hooks', 'save-ls.mjs'), { force: true });
+await cp(join(BUILD_ROOT, 'plugin', 'sidecars', 'ls_sync', 'sidecar.json'), join(TARGET_DIR, 'sidecars', 'ls_sync', 'sidecar.json'), { force: true });
+await cp(join(BUILD_ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs'), join(TARGET_DIR, 'sidecars', 'ls_sync', 'main.mjs'), { force: true });
 await cp(join(BUILD_ROOT, 'plugin', 'assets', 'logo.svg'), join(TARGET_DIR, 'assets', 'logo.svg'), { force: true });
 await cp(join(BUILD_ROOT, 'dist', 'server.mjs'), join(TARGET_DIR, 'dist', 'server.mjs'), { force: true });
 await cp(join(BUILD_ROOT, 'dist', 'app.html'), join(TARGET_DIR, 'dist', 'app.html'), { force: true });
 await cp(join(BUILD_ROOT, 'src'), join(TARGET_DIR, 'src'), { recursive: true, force: true });
 await cp(join(BUILD_ROOT, 'test', 'quota.test.mjs'), join(TARGET_DIR, 'test', 'quota.test.mjs'), { force: true });
 
-// 2. Seed .runtime/ls-conn.json so sidebar / side pane works immediately before next SessionStart
-const connFile = join(TARGET_DIR, '.runtime', 'ls-conn.json');
+// 2. Seed ls-conn.json so sidebar / side pane works immediately before next sidecar launch
+const connTargets = [join(TARGET_DIR, '.runtime', 'ls-conn.json')];
+const appDataDir =
+  process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
+const appPluginData = join(appDataDir, 'plugin_data', 'limit-pace');
+if (existsSync(appPluginData)) {
+  connTargets.push(join(appPluginData, 'ls-conn.json'));
+}
+
 let prevConn = null;
-try {
-  prevConn = JSON.parse(await readFile(connFile, 'utf8'));
-} catch {
-  // ignore missing file
+for (const connFile of connTargets) {
+  try {
+    const parsed = JSON.parse(await readFile(connFile, 'utf8'));
+    if (!prevConn || Number(parsed?.updatedAt || 0) >= Number(prevConn?.updatedAt || 0)) {
+      prevConn = parsed;
+    }
+  } catch {
+    // ignore missing file
+  }
 }
 const seedConvId = process.env.ANTIGRAVITY_CONVERSATION_ID || prevConn?.conversationId || '';
-const connTmp = join(TARGET_DIR, '.runtime', `ls-conn.${process.pid}.tmp`);
-await writeFile(
-  connTmp,
-  JSON.stringify(
-    {
-      address,
-      token,
-      ...(seedConvId ? { conversationId: seedConvId } : {}),
-      updatedAt: Date.now(),
-    },
-    null,
-    2,
-  ),
-  'utf8',
+const now = Date.now();
+const seedPayload = JSON.stringify(
+  {
+    address,
+    token,
+    connUpdatedAt: now,
+    ...(seedConvId ? { conversationId: seedConvId } : {}),
+    ...(prevConn?.lastOpenConversationId
+      ? {
+          lastOpenConversationId: prevConn.lastOpenConversationId,
+          lastOpenAt: prevConn.lastOpenAt || 0,
+        }
+      : {}),
+    updatedAt: now,
+  },
+  null,
+  2,
 );
-await rename(connTmp, connFile);
+
+for (const connFile of connTargets) {
+  const connTmp = `${connFile}.${process.pid}.${now}.tmp`;
+  await writeFile(connTmp, seedPayload, 'utf8');
+  await rename(connTmp, connFile);
+}
 
 // Verify JSON manifests parse cleanly
 JSON.parse(await readFile(join(TARGET_DIR, 'plugin.json'), 'utf8'));
 JSON.parse(await readFile(join(TARGET_DIR, 'mcp_config.json'), 'utf8'));
 JSON.parse(await readFile(join(TARGET_DIR, 'hooks.json'), 'utf8'));
+JSON.parse(await readFile(join(TARGET_DIR, 'sidecars', 'ls_sync', 'sidecar.json'), 'utf8'));
 
 // 3. Verify plugin registration via GetAllPlugins and trigger RefreshMcpServers
 const allPlugins = await lsrpc('GetAllPlugins', {});
