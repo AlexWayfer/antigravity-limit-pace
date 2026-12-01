@@ -236,3 +236,88 @@ test('parseQuotaSummary extracts weekly and 5h buckets per group and keeps 7d wi
   assert.equal(untouchedWeekly.level, 'behind');
   assert.equal(untouchedWeekly.resetText, '');
 });
+
+test('measurePool computes Forecast in Xh Ym countdown before 2% of window has elapsed', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { dirname, join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+
+  // 7d window = 10080m; 2% = 201.6m. At 52.6m elapsed -> 149m left = 2h 29m
+  const elapsed7dMs = Math.round(52.6 * MINUTE);
+  const early7d = measurePool(
+    {
+      key: 'gemini-7d',
+      label: 'Gemini',
+      windowKind: '7d',
+      remainingFraction: 0.94,
+      resetTime: new Date(NOW + SEVEN_DAYS_MS - elapsed7dMs).toISOString(),
+    },
+    NOW,
+    0,
+  );
+  assert.equal(early7d.forecast, null);
+  assert.equal(early7d.forecastPendingText, 'Forecast in 2h 29m');
+
+  // 5h window = 300m; 2% = 6m. At 2m elapsed -> 4m left
+  const early5h = measurePool(
+    {
+      key: 'gemini-5h',
+      label: 'Gemini',
+      windowKind: '5h',
+      remainingFraction: 0.95,
+      resetTime: new Date(NOW + 5 * HOUR - 2 * MINUTE).toISOString(),
+    },
+    NOW,
+    0,
+  );
+  assert.equal(early5h.forecast, null);
+  assert.equal(early5h.forecastPendingText, 'Forecast in 4m');
+
+  // Final 20s before 2% threshold clamps to 1m instead of "Forecast in 0m"
+  const almost2pct = measurePool(
+    {
+      key: 'gemini-5h',
+      label: 'Gemini',
+      windowKind: '5h',
+      remainingFraction: 0.95,
+      resetTime: new Date(NOW + 5 * HOUR - (6 * MINUTE - 20_000)).toISOString(),
+    },
+    NOW,
+    0,
+  );
+  assert.equal(almost2pct.forecast, null);
+  assert.equal(almost2pct.forecastPendingText, 'Forecast in 1m');
+
+  // Untouched (<2%) and already-ready (>=2%) have empty forecastPendingText
+  const untouchedEarly = measurePool(
+    {
+      key: 'claude-5h',
+      label: 'Claude',
+      windowKind: '5h',
+      remainingFraction: 1,
+      resetTime: new Date(NOW + 5 * HOUR - 2 * MINUTE).toISOString(),
+    },
+    NOW,
+    0,
+  );
+  assert.equal(untouchedEarly.forecastPendingText, '');
+
+  const ready5h = measurePool(
+    {
+      key: 'gemini-5h',
+      label: 'Gemini',
+      windowKind: '5h',
+      remainingFraction: 0.95,
+      resetTime: new Date(NOW + 5 * HOUR - 6 * MINUTE).toISOString(),
+    },
+    NOW,
+    0,
+  );
+  assert.ok(ready5h.forecast);
+  assert.equal(ready5h.forecastPendingText, '');
+
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const appHtml = await readFile(join(root, 'dist', 'app.html'), 'utf8');
+  assert.ok(!appHtml.includes('Measuring pace'), 'Bundled UI should no longer show Measuring pace');
+  assert.ok(appHtml.includes('Forecast in '), 'Bundled UI should include Forecast in countdown');
+});

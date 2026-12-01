@@ -21769,33 +21769,40 @@ function measurePool(pool, now = Date.now(), threshold = 0) {
   const margin = toThreshold(threshold);
   const level = used <= 0 ? "behind" : diff > margin ? "ahead" : diff >= -margin ? "close" : "behind";
   let forecast = null;
-  if (hasReset && rawLeftMs > 0 && elapsed >= 2) {
-    if (used <= 0) {
-      forecast = {
-        runsOut: false,
-        projectedAtReset: 0,
-        remainingAtReset: 100,
-        text: "100% at reset"
-      };
-    } else {
-      const elapsedMs = windowMs - leftMs;
-      const timeToEmptyMs = (100 - used) / used * elapsedMs;
-      if (timeToEmptyMs < leftMs) {
-        forecast = {
-          runsOut: true,
-          timeToEmptyMs,
-          text: `Runs out in ${formatLeft(timeToEmptyMs)}`
-        };
-      } else {
-        const projectedAtReset = Math.min(100, Math.round(used / elapsed * 100));
-        const remainingAtReset = Math.max(0, 100 - projectedAtReset);
+  let forecastPendingText = "";
+  if (hasReset && rawLeftMs > 0) {
+    if (elapsed >= 2) {
+      if (used <= 0) {
         forecast = {
           runsOut: false,
-          projectedAtReset,
-          remainingAtReset,
-          text: `${remainingAtReset}% at reset`
+          projectedAtReset: 0,
+          remainingAtReset: 100,
+          text: "100% at reset"
         };
+      } else {
+        const elapsedMs = windowMs - leftMs;
+        const timeToEmptyMs = (100 - used) / used * elapsedMs;
+        if (timeToEmptyMs < leftMs) {
+          forecast = {
+            runsOut: true,
+            timeToEmptyMs,
+            text: `Runs out in ${formatLeft(timeToEmptyMs)}`
+          };
+        } else {
+          const projectedAtReset = Math.min(100, Math.round(used / elapsed * 100));
+          const remainingAtReset = Math.max(0, 100 - projectedAtReset);
+          forecast = {
+            runsOut: false,
+            projectedAtReset,
+            remainingAtReset,
+            text: `${remainingAtReset}% at reset`
+          };
+        }
       }
+    } else if (used > 0) {
+      const elapsedMs = windowMs - leftMs;
+      const waitMs = Math.max(MINUTE, windowMs * 0.02 - elapsedMs);
+      forecastPendingText = `Forecast in ${formatLeft(waitMs)}`;
     }
   }
   const resetText = !hasReset ? "" : rawLeftMs <= 0 ? "Resetting\u2026" : `Resets in ${formatLeft(leftMs)}`;
@@ -21815,6 +21822,7 @@ function measurePool(pool, now = Date.now(), threshold = 0) {
     diff,
     level,
     forecast,
+    forecastPendingText,
     resetText
   };
 }
@@ -22499,7 +22507,7 @@ function summaryText(snap) {
   if (snap.plan) lines.push(`Plan: ${snap.plan}`);
   for (const m of visible) {
     const figs = formatFigures(m, snap.settings.figures);
-    const fc = snap.settings.showForecast && m.forecast ? ` \xB7 ${m.forecast.text}` : "";
+    const fc = snap.settings.showForecast ? m.forecast ? ` \xB7 ${m.forecast.text}` : m.forecastPendingText ? ` \xB7 ${m.forecastPendingText}` : "" : "";
     const rst = snap.settings.showReset && m.resetText ? ` (${m.resetText})` : "";
     lines.push(`${m.label} (${m.windowKind}): ${figs}${fc}${rst}`);
   }

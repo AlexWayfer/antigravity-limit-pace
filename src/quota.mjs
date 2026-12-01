@@ -255,33 +255,40 @@ export function measurePool(pool, now = Date.now(), threshold = 0) {
           : 'behind';
 
   let forecast = null;
-  if (hasReset && rawLeftMs > 0 && elapsed >= 2) {
-    if (used <= 0) {
-      forecast = {
-        runsOut: false,
-        projectedAtReset: 0,
-        remainingAtReset: 100,
-        text: '100% at reset',
-      };
-    } else {
-      const elapsedMs = windowMs - leftMs;
-      const timeToEmptyMs = ((100 - used) / used) * elapsedMs;
-      if (timeToEmptyMs < leftMs) {
-        forecast = {
-          runsOut: true,
-          timeToEmptyMs,
-          text: `Runs out in ${formatLeft(timeToEmptyMs)}`,
-        };
-      } else {
-        const projectedAtReset = Math.min(100, Math.round((used / elapsed) * 100));
-        const remainingAtReset = Math.max(0, 100 - projectedAtReset);
+  let forecastPendingText = '';
+  if (hasReset && rawLeftMs > 0) {
+    if (elapsed >= 2) {
+      if (used <= 0) {
         forecast = {
           runsOut: false,
-          projectedAtReset,
-          remainingAtReset,
-          text: `${remainingAtReset}% at reset`,
+          projectedAtReset: 0,
+          remainingAtReset: 100,
+          text: '100% at reset',
         };
+      } else {
+        const elapsedMs = windowMs - leftMs;
+        const timeToEmptyMs = ((100 - used) / used) * elapsedMs;
+        if (timeToEmptyMs < leftMs) {
+          forecast = {
+            runsOut: true,
+            timeToEmptyMs,
+            text: `Runs out in ${formatLeft(timeToEmptyMs)}`,
+          };
+        } else {
+          const projectedAtReset = Math.min(100, Math.round((used / elapsed) * 100));
+          const remainingAtReset = Math.max(0, 100 - projectedAtReset);
+          forecast = {
+            runsOut: false,
+            projectedAtReset,
+            remainingAtReset,
+            text: `${remainingAtReset}% at reset`,
+          };
+        }
       }
+    } else if (used > 0) {
+      const elapsedMs = windowMs - leftMs;
+      const waitMs = Math.max(MINUTE, windowMs * 0.02 - elapsedMs);
+      forecastPendingText = `Forecast in ${formatLeft(waitMs)}`;
     }
   }
 
@@ -307,6 +314,7 @@ export function measurePool(pool, now = Date.now(), threshold = 0) {
     diff,
     level,
     forecast,
+    forecastPendingText,
     resetText,
   };
 }

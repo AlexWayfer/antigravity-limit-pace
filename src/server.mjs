@@ -516,7 +516,13 @@ function summaryText(snap) {
   if (snap.plan) lines.push(`Plan: ${snap.plan}`);
   for (const m of visible) {
     const figs = formatFigures(m, snap.settings.figures);
-    const fc = snap.settings.showForecast && m.forecast ? ` · ${m.forecast.text}` : '';
+    const fc = snap.settings.showForecast
+      ? m.forecast
+        ? ` · ${m.forecast.text}`
+        : m.forecastPendingText
+          ? ` · ${m.forecastPendingText}`
+          : ''
+      : '';
     const rst = snap.settings.showReset && m.resetText ? ` (${m.resetText})` : '';
     lines.push(`${m.label} (${m.windowKind}): ${figs}${fc}${rst}`);
   }

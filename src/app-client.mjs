@@ -108,7 +108,10 @@ function renderForecastHtml(m) {
   if (m.used <= 0) {
     return `<span class="forecast muted">Unused</span>`;
   }
-  return `<span class="forecast muted">Measuring pace…</span>`;
+  if (m.forecastPendingText) {
+    return `<span class="forecast muted">${esc(m.forecastPendingText)}</span>`;
+  }
+  return '';
 }
 
 function renderHeader() {
