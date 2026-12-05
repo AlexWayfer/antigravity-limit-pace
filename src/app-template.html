@@ -217,6 +217,35 @@
         margin-right: -4px;
       }
 
+      .auto-pill {
+        border: 1px solid transparent;
+        border-radius: 5px;
+        background: transparent;
+        color: var(--fg-2);
+        font-family: inherit;
+        font-size: 11.5px;
+        line-height: 1.25;
+        padding: 1px 6px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+
+      .auto-pill:hover {
+        color: var(--fg);
+        background: var(--track);
+      }
+
+      .auto-pill.on {
+        color: var(--ok);
+        border-color: var(--line-strong);
+        background: var(--card-bg);
+        font-weight: 500;
+      }
+
+      .auto-pill.on:hover {
+        background: var(--track);
+      }
+
       .ctx-btn {
         position: relative;
         width: 22px;

@@ -17,7 +17,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   showForecast: true,
   showReset: true,
   showContext: true,
-  contextCompactK: 250,
+  contextCompactK: 150,
+  autoCompact: true,
 });
 
 function toChoice(value, allowed, fallback) {
@@ -46,6 +47,7 @@ export function normalizeSettings(raw = {}) {
     showReset: typeof src.showReset === 'boolean' ? src.showReset : DEFAULT_SETTINGS.showReset,
     showContext: typeof src.showContext === 'boolean' ? src.showContext : DEFAULT_SETTINGS.showContext,
     contextCompactK: toCompactK(src.contextCompactK ?? DEFAULT_SETTINGS.contextCompactK),
+    autoCompact: typeof src.autoCompact === 'boolean' ? src.autoCompact : DEFAULT_SETTINGS.autoCompact,
   };
 }
 

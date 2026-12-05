@@ -410,10 +410,11 @@ test('includes active conversation context in snapshot and persists context sett
 
     const saved = await client.callTool({
       name: 'save_settings',
-      arguments: { showContext: false, contextCompactK: 300 },
+      arguments: { showContext: false, contextCompactK: 300, autoCompact: false },
     });
     assert.equal(saved.structuredContent?.settings?.showContext, false);
     assert.equal(saved.structuredContent?.settings?.contextCompactK, 300);
+    assert.equal(saved.structuredContent?.settings?.autoCompact, false);
   } finally {
     await client.close().catch(() => {});
     mockLs.close();
@@ -613,6 +614,11 @@ test('isolates parallel chats via hook stdin + explicit conversationId, and uses
   }
 });
 
+test('plugin mcp_config.json marks open_limit_pace as eager', async () => {
+  const mcpCfg = JSON.parse(await readFile(join(ROOT, 'plugin', 'mcp_config.json'), 'utf8'));
+  assert.equal(mcpCfg.mcpServers?.['limit-pace']?.tools?.open_limit_pace?.eager, true);
+});
+
 test('ls_sync sidecar syncs live LS credentials on startup and hooks without LS env vars do not clobber them', async () => {
   const { cp, mkdir, writeFile } = await import('node:fs/promises');
   const { execFile, spawn } = await import('node:child_process');
@@ -793,6 +799,126 @@ test('ls_sync sidecar syncs live LS credentials on startup and hooks without LS 
   } finally {
     await client.close().catch(() => {});
     liveLs.close();
+    await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Stop hook in hooks.json returns decision:stop and auto-compacts idle conversation above configured threshold', async () => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const { spawn } = await import('node:child_process');
+  const tmpRoot = await mkdtemp(join(tmpdir(), 'limit-pace-stophook-'));
+  const tmpData = join(tmpRoot, 'data');
+  const tmpBrain = join(tmpRoot, 'brain');
+  const convId = 'conv-auto-stop';
+
+  await mkdir(tmpData, { recursive: true });
+  await mkdir(join(tmpBrain, convId, '.system_generated', 'logs'), { recursive: true });
+
+  const transcriptPath = join(tmpBrain, convId, '.system_generated', 'logs', 'transcript.jsonl');
+  await writeFile(
+    transcriptPath,
+    JSON.stringify({
+      step_index: 7,
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-medium',
+      created_at: '2026-12-05T09:00:00Z',
+      input_tokens: 12_000,
+      cache_read_tokens: 195_000,
+      output_tokens: 800,
+    }) + '\n',
+    'utf8',
+  );
+
+  // Configure custom 180K threshold with autoCompact: true
+  await writeFile(
+    join(tmpData, 'settings.json'),
+    JSON.stringify({ contextCompactK: 180, autoCompact: true }),
+    'utf8',
+  );
+
+  let status = 'CASCADE_RUN_STATUS_RUNNING';
+  const sentCompacts = [];
+  const mockLs = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      if (req.method === 'POST' && req.headers['x-codeium-csrf-token'] === 'stop-csrf') {
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ trajectorySummaries: { [convId]: { status } } }));
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/GetSlashCommands') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ commands: [{ info: { name: 'compact' } }] }));
+          return;
+        }
+        if (req.url === '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage') {
+          sentCompacts.push(JSON.parse(rawBody));
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{}');
+          return;
+        }
+      }
+      res.writeHead(403);
+      res.end('forbidden');
+    });
+  });
+
+  await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+  const { port } = mockLs.address();
+
+  try {
+    const hooksCfg = JSON.parse(await readFile(join(ROOT, 'plugin', 'hooks.json'), 'utf8'));
+    assert.ok(Array.isArray(hooksCfg['limit-pace-ls']?.Stop), 'hooks.json must register Stop hook');
+
+    const runStopHook = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [join(ROOT, 'plugin', 'hooks', 'save-ls.mjs')], {
+          env: {
+            ...process.env,
+            PLUGIN_ROOT: ROOT,
+            PLUGIN_DATA: tmpData,
+            ANTIGRAVITY_BRAIN_DIR: tmpBrain,
+            ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${port}`,
+            ANTIGRAVITY_CSRF_TOKEN: 'stop-csrf',
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let out = '';
+        child.stdout.on('data', (c) => {
+          out += c.toString('utf8');
+        });
+        child.on('error', reject);
+        child.on('close', (code) =>
+          code === 0 ? resolve(out.trim()) : reject(new Error(`Stop hook exited with ${code}`)),
+        );
+        child.stdin.end(
+          JSON.stringify({
+            hookEventName: 'Stop',
+            conversationId: convId,
+            transcriptPath,
+            terminationReason: 'NO_TOOL_CALL',
+            fullyIdle: true,
+          }),
+        );
+      });
+
+    const hookOut = await runStopHook();
+    assert.deepEqual(JSON.parse(hookOut), { decision: 'stop' });
+
+    // Transition mock cascade to IDLE right after Stop hook returns
+    status = 'CASCADE_RUN_STATUS_IDLE';
+
+    const deadline = Date.now() + 4_000;
+    while (sentCompacts.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    assert.equal(sentCompacts.length, 1, 'Detached Stop worker should send /compact once cascade becomes IDLE');
+    assert.equal(sentCompacts[0].cascadeId, convId);
+  } finally {
+    mockLs.close();
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });

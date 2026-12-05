@@ -39,4 +39,23 @@ await esbuild.build({
   },
 });
 
-console.log('Built dist/app.html and dist/server.mjs successfully.');
+// 3. Bundle standalone hook and sidecar entrypoints (zero external runtime deps)
+await esbuild.build({
+  entryPoints: [join(ROOT, 'src', 'save-ls.mjs')],
+  bundle: true,
+  outfile: join(ROOT, 'plugin', 'hooks', 'save-ls.mjs'),
+  format: 'esm',
+  platform: 'node',
+  target: ['node22'],
+});
+
+await esbuild.build({
+  entryPoints: [join(ROOT, 'src', 'ls-sync.mjs')],
+  bundle: true,
+  outfile: join(ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs'),
+  format: 'esm',
+  platform: 'node',
+  target: ['node22'],
+});
+
+console.log('Built dist/app.html, dist/server.mjs, plugin/hooks/save-ls.mjs, and plugin/sidecars/ls_sync/main.mjs successfully.');

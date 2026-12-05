@@ -1,4 +1,4 @@
-export const DEFAULT_COMPACT_K = 250;
+export const DEFAULT_COMPACT_K = 150;
 
 /**
  * Infer a model's maximum context window in tokens from its identifier.
@@ -86,6 +86,7 @@ export function parseTranscriptContext(jsonlText) {
       const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
       result = {
         model: entry.model ? String(entry.model) : null,
+        stepIndex: typeof entry.step_index === 'number' ? entry.step_index : null,
         inputTokens: 0,
         cacheReadTokens: 0,
         outputTokens,
@@ -93,6 +94,7 @@ export function parseTranscriptContext(jsonlText) {
         updatedAt: entry.created_at || null,
         justCompacted: !sawActivityAfterTokenStep,
         compactInFlight,
+        hasPostTurnActivity: sawActivityAfterTokenStep,
       };
       if (result.model) break;
       continue;
@@ -106,6 +108,7 @@ export function parseTranscriptContext(jsonlText) {
       const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
       result = {
         model: entry.model ? String(entry.model) : null,
+        stepIndex: typeof entry.step_index === 'number' ? entry.step_index : null,
         inputTokens,
         cacheReadTokens,
         outputTokens,
@@ -113,6 +116,7 @@ export function parseTranscriptContext(jsonlText) {
         updatedAt: entry.created_at || null,
         justCompacted: false,
         compactInFlight,
+        hasPostTurnActivity: sawActivityAfterTokenStep,
       };
       break;
     }

@@ -18,5 +18,8 @@ Click `⚙` in the widget header to customize:
 - **Indicator**: `Bar`, `Ring`, `Both`, or `None`
 - **Forecast**: Show/hide `57% at reset` / `Runs out in Xh Ym` (shown once 2% of the window has elapsed)
 - **Reset time**: Show/hide `Resets in Xh Ym`
+- **Context**: Show/hide live conversation context token meter and manual `/compact` button
+- **Compact at, K**: Context token threshold (`0`–`1000`K, default `150`K; `0` disables the threshold)
+- **Auto-compact**: Automatically run native `/compact` right after a finished turn crosses `Compact at, K` (default `On`; can also be toggled from the `Auto ~150K` pill on the Context card)
 
 All settings persist locally on disk across conversations and app restarts. Nothing is sent over the network.

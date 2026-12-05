@@ -17,12 +17,15 @@ import {
   parseUserStatus,
 } from './quota.mjs';
 import { formatTokens, measureContext, readConversationContext } from './context.mjs';
+import { cleanEnvPath, resolveAutoCompactStateDir } from './auto-compact.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const PLUGIN_ROOT = process.env.PLUGIN_ROOT || dirname(__dirname);
-const DATA_DIR =
-  process.env.PLUGIN_DATA ||
-  join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace', '.runtime');
+const PLUGIN_ROOT = cleanEnvPath(process.env.PLUGIN_ROOT) || dirname(__dirname);
+const DATA_DIR = resolveAutoCompactStateDir({
+  pluginData: cleanEnvPath(process.env.PLUGIN_DATA),
+  pluginRoot: PLUGIN_ROOT,
+  env: process.env,
+});
 const RUNTIME_CONN_FILE = join(PLUGIN_ROOT, '.runtime', 'ls-conn.json');
 const SETTINGS_FILE = join(DATA_DIR, 'settings.json');
 const LAST_STATUS_FILE = join(DATA_DIR, 'last-status.json');
@@ -596,7 +599,9 @@ function summaryText(snap) {
   }
   if (snap.settings.showContext && snap.context) {
     const cm = measureContext(snap.context, snap.settings.contextCompactK);
-    const compactNote = cm.compactTokens > 0 ? ` · compact ~${formatTokens(cm.compactTokens)}` : '';
+    const compactLabel = snap.settings.autoCompact ? 'auto-compact' : 'compact';
+    const compactNote =
+      cm.compactTokens > 0 ? ` · ${compactLabel} ~${formatTokens(cm.compactTokens)}` : '';
     lines.push(
       `Context (${cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}`,
     );
@@ -724,6 +729,7 @@ server.registerTool(
       showReset: z.boolean().optional(),
       showContext: z.boolean().optional(),
       contextCompactK: z.number().optional(),
+      autoCompact: z.boolean().optional(),
       conversationId: z.string().optional(),
     },
     annotations: {

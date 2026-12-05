@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  DEFAULT_COMPACT_K,
   formatTokens,
   inferModelContextLimit,
   measureContext,
@@ -140,6 +141,60 @@ test('measureContext computes percentages, compact tick, and warning levels', ()
   assert.equal(claude.maxTokens, 200_000);
   assert.equal(claude.compactPct, null);
   assert.equal(claude.level, 'close');
+
+  assert.equal(DEFAULT_COMPACT_K, 150);
+  const atDefault = measureContext({ model: 'gemini-4-hydrogen-medium', currentTokens: 150_000 });
+  assert.equal(atDefault.compactTokens, 150_000);
+  assert.equal(atDefault.level, 'ahead');
+});
+
+test('parseTranscriptContext exposes stepIndex and hasPostTurnActivity for clean turn-end detection', () => {
+  const cleanEnd = parseTranscriptContext(
+    [
+      JSON.stringify({ step_index: 10, type: 'USER_INPUT', content: 'hello' }),
+      JSON.stringify({
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-medium',
+        input_tokens: 15_000,
+        cache_read_tokens: 190_000,
+        output_tokens: 1_200,
+      }),
+    ].join('\n'),
+  );
+  assert.equal(cleanEnd.stepIndex, 11);
+  assert.equal(cleanEnd.hasPostTurnActivity, false);
+
+  const withToolStepAfter = parseTranscriptContext(
+    [
+      JSON.stringify({
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-medium',
+        input_tokens: 15_000,
+        cache_read_tokens: 190_000,
+        output_tokens: 1_200,
+      }),
+      JSON.stringify({ step_index: 12, type: 'GENERIC', content: 'tool result' }),
+    ].join('\n'),
+  );
+  assert.equal(withToolStepAfter.stepIndex, 11);
+  assert.equal(withToolStepAfter.hasPostTurnActivity, true);
+
+  const withUserFollowUp = parseTranscriptContext(
+    [
+      JSON.stringify({
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-medium',
+        input_tokens: 15_000,
+        cache_read_tokens: 190_000,
+        output_tokens: 1_200,
+      }),
+      JSON.stringify({ step_index: 12, type: 'USER_INPUT', content: '<USER_REQUEST>wait</USER_REQUEST>' }),
+    ].join('\n'),
+  );
+  assert.equal(withUserFollowUp.hasPostTurnActivity, true);
 });
 
 test('readConversationContext reads specified conversationId or falls back to newest transcript', async () => {

@@ -212,6 +212,10 @@ function renderSettings() {
         <label class="setting-label" for="compact-k-input">Compact at, K</label>
         <input id="compact-k-input" class="num-input" type="number" min="0" max="1000" step="10" value="${esc(s.contextCompactK)}"/>
       </div>
+      <div class="setting-row">
+        <span class="setting-label">Auto-compact</span>
+        ${segButtons('autoCompact', ['on', 'off'], s.autoCompact ? 'on' : 'off', { on: 'On', off: 'Off' })}
+      </div>
     </section>
   `;
 }
@@ -277,7 +281,9 @@ function renderContextSection(s) {
   const cls = levelClass(cm.level);
   const showBar = s.indicator === 'Bar' || s.indicator === 'Both';
   const showRing = s.indicator === 'Ring' || s.indicator === 'Both';
-  const compactNote = cm.compactTokens > 0 ? `, compact ~${formatTokens(cm.compactTokens)}` : '';
+  const compactModeLabel = s.autoCompact ? 'auto-compact' : 'compact';
+  const compactNote =
+    cm.compactTokens > 0 ? `, ${compactModeLabel} ~${formatTokens(cm.compactTokens)}` : '';
   const tooltip = `Context (${cm.model || cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}`;
 
   const ringHtml = showRing
@@ -287,13 +293,18 @@ function renderContextSection(s) {
     ? `<div class="bar ${cls}" title="${esc(tooltip)}">` +
       `<b class="${cm.currentTokens > 0 ? 'non-zero' : ''}" style="width:${cm.usedPct.toFixed(2)}%"></b>` +
       (cm.compactPct !== null
-        ? `<i class="tick" style="left:${cm.compactPct.toFixed(2)}%" title="Compact threshold: ~${esc(formatTokens(cm.compactTokens))}"></i>`
+        ? `<i class="tick" style="left:${cm.compactPct.toFixed(2)}%" title="${s.autoCompact ? 'Auto-compact' : 'Compact'} threshold: ~${esc(formatTokens(cm.compactTokens))}"></i>`
         : '') +
       `</div>`
     : '';
 
+  const compactPillTip = s.autoCompact
+    ? `Auto-compact at ~${formatTokens(cm.compactTokens)} · click to turn off`
+    : `Auto-compact off · click to enable at ~${formatTokens(cm.compactTokens)}`;
   const compactHeaderHtml =
-    cm.compactTokens > 0 ? `<span class="sub">Compact ~${esc(formatTokens(cm.compactTokens))}</span>` : '';
+    cm.compactTokens > 0
+      ? `<button type="button" class="auto-pill ${s.autoCompact ? 'on' : ''}" data-action="toggle-auto-compact" aria-pressed="${s.autoCompact}" title="${esc(compactPillTip)}">${s.autoCompact ? 'Auto' : 'Compact'} ~${esc(formatTokens(cm.compactTokens))}</button>`
+      : '';
 
   let compactStatusHtml = '';
   if (cm.justCompacted) {
@@ -591,6 +602,9 @@ document.addEventListener('click', (e) => {
     } else if (act === 'compact-context') {
       if (actionBtn.getAttribute('aria-disabled') === 'true') return;
       void runCompactContext();
+    } else if (act === 'toggle-auto-compact') {
+      const cur = normalizeSettings(snapshot?.settings ?? DEFAULT_SETTINGS);
+      void updateSetting({ autoCompact: !cur.autoCompact });
     }
     return;
   }
@@ -600,7 +614,12 @@ document.addEventListener('click', (e) => {
     e.preventDefault();
     const field = segBtn.dataset.setting;
     const rawVal = segBtn.dataset.value;
-    if (field === 'showForecast' || field === 'showReset' || field === 'showContext') {
+    if (
+      field === 'showForecast' ||
+      field === 'showReset' ||
+      field === 'showContext' ||
+      field === 'autoCompact'
+    ) {
       void updateSetting({ [field]: rawVal === 'on' });
     } else {
       void updateSetting({ [field]: rawVal });
@@ -617,7 +636,9 @@ settingsEl.addEventListener('change', (e) => {
     void updateSetting({ threshold: clamped });
   } else if (e.target.id === 'compact-k-input') {
     const num = Number(String(e.target.value).trim().replace(',', '.'));
-    const clamped = Number.isFinite(num) ? Math.min(1000, Math.max(0, Math.round(num))) : 250;
+    const clamped = Number.isFinite(num)
+      ? Math.min(1000, Math.max(0, Math.round(num)))
+      : DEFAULT_SETTINGS.contextCompactK;
     e.target.value = String(clamped);
     void updateSetting({ contextCompactK: clamped });
   }

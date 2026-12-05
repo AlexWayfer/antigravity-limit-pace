@@ -321,3 +321,28 @@ test('measurePool computes Forecast in Xh Ym countdown before 2% of window has e
   assert.ok(!appHtml.includes('Measuring pace'), 'Bundled UI should no longer show Measuring pace');
   assert.ok(appHtml.includes('Forecast in '), 'Bundled UI should include Forecast in countdown');
 });
+
+test('defaults contextCompactK to 150 and autoCompact to true, and normalizes overrides', async () => {
+  assert.equal(DEFAULT_SETTINGS.contextCompactK, 150);
+  assert.equal(DEFAULT_SETTINGS.autoCompact, true);
+
+  const defaults = normalizeSettings({});
+  assert.equal(defaults.contextCompactK, 150);
+  assert.equal(defaults.autoCompact, true);
+
+  const custom = normalizeSettings({ contextCompactK: 180, autoCompact: false });
+  assert.equal(custom.contextCompactK, 180);
+  assert.equal(custom.autoCompact, false);
+
+  const zero = normalizeSettings({ contextCompactK: 0, autoCompact: true });
+  assert.equal(zero.contextCompactK, 0);
+  assert.equal(zero.autoCompact, true);
+
+  const { dirname, join } = await import('node:path');
+  const { readFile } = await import('node:fs/promises');
+  const { fileURLToPath } = await import('node:url');
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const appHtml = await readFile(join(root, 'dist', 'app.html'), 'utf8');
+  assert.ok(appHtml.includes('Auto-compact'), 'Bundled UI should include Auto-compact setting');
+  assert.ok(appHtml.includes('toggle-auto-compact'), 'Bundled UI should include quick auto-compact toggle');
+});
