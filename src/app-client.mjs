@@ -24,12 +24,14 @@ let snapshot = null;
 let settingsOpen = false;
 let refreshing = false;
 let compacting = false;
+let compactingConvId = '';
 let compactWatchUntil = 0;
+let compactWatchConvId = '';
+let compactWatchInitialTokens = 0;
 let compactWatchTimer = null;
 let compactError = '';
 let compactErrorTimer = null;
 let rawOwnerConversationId = '';
-let hostConnected = false;
 let pendingPinnedRefresh = false;
 
 const headerEl = document.getElementById('header-slot');
@@ -214,8 +216,16 @@ function renderSettings() {
   `;
 }
 
+function isWatchingConv(convId) {
+  if (Date.now() >= compactWatchUntil) return false;
+  if (compactWatchConvId && convId && compactWatchConvId !== convId) return false;
+  return true;
+}
+
 function renderCompactButton(cm) {
-  const inFlight = compacting || cm.compactInFlight || Date.now() < compactWatchUntil;
+  const isCompactingThis =
+    compacting && (!compactingConvId || !cm.conversationId || compactingConvId === cm.conversationId);
+  const inFlight = isCompactingThis || cm.compactInFlight || isWatchingConv(cm.conversationId);
   let blocked = false;
   let btnCls = 'icon-btn ctx-btn';
   let tip = 'Compact context now';
@@ -403,11 +413,7 @@ function renderAll(includeSettings = false) {
 }
 
 function effectiveConversationId() {
-  if (!rawOwnerConversationId) return '';
-  if (hostConnected && !app.getHostCapabilities()?.message) {
-    return '';
-  }
-  return rawOwnerConversationId;
+  return rawOwnerConversationId || '';
 }
 
 async function refreshData(force = false) {
@@ -427,6 +433,12 @@ async function refreshData(force = false) {
       const latestCid = effectiveConversationId();
       if (!latestCid || latestCid === cid) {
         snapshot = res.structuredContent;
+        if (snapshot?.context?.compactInFlight && !compactWatchTimer) {
+          startCompactWatch(
+            snapshot.context.currentTokens,
+            snapshot.context.conversationId || '',
+          );
+        }
       } else {
         pendingPinnedRefresh = true;
       }
@@ -461,9 +473,18 @@ async function updateSetting(patch) {
       arguments: { ...optimistic, ...(cid ? { conversationId: cid } : {}) },
     });
     if (!res?.isError && res?.structuredContent) {
-      snapshot = res.structuredContent;
+      const latestCid = effectiveConversationId();
+      if (!latestCid || latestCid === cid) {
+        snapshot = res.structuredContent;
+      } else {
+        pendingPinnedRefresh = true;
+      }
       renderHeader();
       renderMetrics();
+      if (pendingPinnedRefresh && !refreshing) {
+        pendingPinnedRefresh = false;
+        void refreshData(false);
+      }
     }
   } catch {
     // optimistic state stays in view
@@ -472,15 +493,19 @@ async function updateSetting(patch) {
 
 function stopCompactWatch() {
   compactWatchUntil = 0;
+  compactWatchConvId = '';
+  compactWatchInitialTokens = 0;
   if (compactWatchTimer) {
     clearInterval(compactWatchTimer);
     compactWatchTimer = null;
   }
 }
 
-function startCompactWatch(initialTokens) {
+function startCompactWatch(initialTokens, convId = '') {
   stopCompactWatch();
   compactWatchUntil = Date.now() + 30_000;
+  compactWatchConvId = convId ? String(convId) : '';
+  compactWatchInitialTokens = Number(initialTokens) || 0;
   compactWatchTimer = setInterval(async () => {
     if (Date.now() >= compactWatchUntil) {
       stopCompactWatch();
@@ -489,7 +514,14 @@ function startCompactWatch(initialTokens) {
     }
     await refreshData(false);
     const ctx = snapshot?.context;
-    if (ctx?.justCompacted || (ctx && ctx.currentTokens < initialTokens && !ctx.compactInFlight)) {
+    if (!ctx) return;
+    if (compactWatchConvId && ctx.conversationId && ctx.conversationId !== compactWatchConvId) {
+      return;
+    }
+    if (
+      ctx.justCompacted ||
+      (ctx.currentTokens < compactWatchInitialTokens && !ctx.compactInFlight)
+    ) {
       stopCompactWatch();
       renderMetrics();
     }
@@ -508,32 +540,39 @@ function showCompactError(msg) {
 }
 
 async function runCompactContext() {
-  if (compacting || Date.now() < compactWatchUntil) return;
+  const cid = effectiveConversationId() || snapshot?.context?.conversationId || '';
+  if (compacting || isWatchingConv(cid)) return;
   const initialTokens = snapshot?.context?.currentTokens ?? 0;
   compacting = true;
+  compactingConvId = cid;
   compactError = '';
   renderMetrics();
 
-  const cid = effectiveConversationId() || snapshot?.context?.conversationId || '';
   try {
     const res = await app.callServerTool({
       name: 'compact_context',
       arguments: cid ? { conversationId: cid } : {},
     });
     if (!res?.isError && res?.structuredContent) {
-      snapshot = res.structuredContent;
+      const latestCid = effectiveConversationId();
+      if (!latestCid || !cid || latestCid === cid) {
+        snapshot = res.structuredContent;
+      }
     }
     const cr = res?.structuredContent?.compactResult;
     if (cr?.ok) {
       compacting = false;
-      startCompactWatch(initialTokens);
+      compactingConvId = '';
+      startCompactWatch(initialTokens, cr.conversationId || cid);
       renderMetrics();
     } else {
       compacting = false;
+      compactingConvId = '';
       showCompactError(cr?.error || 'Compact failed');
     }
   } catch (err) {
     compacting = false;
+    compactingConvId = '';
     showCompactError(err?.message || 'Compact failed');
   }
 }
@@ -594,13 +633,24 @@ function applyHostCtx(ctx) {
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
   if (!sc) return;
+  const hasOwnerField = Object.prototype.hasOwnProperty.call(sc, 'ownerConversationId');
   const incomingOwner = sc.ownerConversationId || '';
-  const ownerChanged = Boolean(incomingOwner && incomingOwner !== rawOwnerConversationId);
-  if (incomingOwner) {
+  const ownerChanged = hasOwnerField
+    ? incomingOwner !== rawOwnerConversationId
+    : Boolean(incomingOwner && incomingOwner !== rawOwnerConversationId);
+  if (hasOwnerField) {
+    rawOwnerConversationId = incomingOwner;
+  } else if (incomingOwner) {
     rawOwnerConversationId = incomingOwner;
   }
   if (!snapshot || (sc.generatedAt || 0) >= (snapshot.generatedAt || 0) || ownerChanged) {
     snapshot = sc;
+    if (snapshot?.context?.compactInFlight && !compactWatchTimer) {
+      startCompactWatch(
+        snapshot.context.currentTokens,
+        snapshot.context.conversationId || '',
+      );
+    }
     renderAll(settingsOpen);
   }
   const ageMs = Date.now() - Number(sc.generatedAt || 0);
@@ -616,7 +666,6 @@ app.onhostcontextchanged = (ctx) => {
 renderAll(false);
 
 app.connect().then(() => {
-  hostConnected = true;
   applyHostCtx(app.getHostContext());
   setTimeout(() => {
     if (!snapshot) {

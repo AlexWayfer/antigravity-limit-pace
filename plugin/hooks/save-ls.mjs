@@ -83,6 +83,32 @@ function syncHookState(targetPaths, { conversationId, isOpenCall }) {
   const nextLastOpenAt =
     isOpenCall && conversationId ? now : Number(bestMeta?.lastOpenAt || 0);
 
+  const OPEN_TTL_MS = 15_000;
+  const openMap = new Map();
+  for (const targetPath of targetPaths) {
+    const parsed = readJsonSafe(targetPath);
+    if (!Array.isArray(parsed?.pendingOpens)) continue;
+    for (const item of parsed.pendingOpens) {
+      if (
+        item?.id &&
+        item?.conversationId &&
+        now - Number(item.at || 0) < OPEN_TTL_MS &&
+        !openMap.has(String(item.id))
+      ) {
+        openMap.set(String(item.id), {
+          id: String(item.id),
+          conversationId: String(item.conversationId),
+          at: Number(item.at),
+        });
+      }
+    }
+  }
+  if (isOpenCall && conversationId) {
+    const openId = `${now}-${process.pid}-${Math.random().toString(36).slice(2, 7)}`;
+    openMap.set(openId, { id: openId, conversationId, at: now });
+  }
+  const pendingOpens = [...openMap.values()].sort((a, b) => a.at - b.at).slice(-16);
+
   for (const targetPath of targetPaths) {
     try {
       const prev = readJsonSafe(targetPath);
@@ -101,6 +127,7 @@ function syncHookState(targetPaths, { conversationId, isOpenCall }) {
         ...(nextLastOpenConv
           ? { lastOpenConversationId: nextLastOpenConv, lastOpenAt: nextLastOpenAt }
           : {}),
+        ...(pendingOpens.length > 0 ? { pendingOpens } : {}),
         updatedAt: now,
       };
 

@@ -64,6 +64,14 @@ function syncConnFiles(bootConnUpdatedAt) {
       const lastOpenConvId =
         bestMeta?.lastOpenConversationId || prev?.lastOpenConversationId || '';
       const lastOpenAt = Number(bestMeta?.lastOpenAt || prev?.lastOpenAt || 0);
+      const rawOpens = Array.isArray(bestMeta?.pendingOpens)
+        ? bestMeta.pendingOpens
+        : Array.isArray(prev?.pendingOpens)
+          ? prev.pendingOpens
+          : [];
+      const pendingOpens = rawOpens.filter(
+        (item) => item?.id && item?.conversationId && now - Number(item.at || 0) < 15_000,
+      );
 
       const payload = {
         address,
@@ -73,6 +81,7 @@ function syncConnFiles(bootConnUpdatedAt) {
         ...(lastOpenConvId
           ? { lastOpenConversationId: lastOpenConvId, lastOpenAt }
           : {}),
+        ...(pendingOpens.length > 0 ? { pendingOpens } : {}),
         updatedAt: Math.max(now, Number(bestMeta?.updatedAt || 0)),
       };
 

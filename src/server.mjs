@@ -26,16 +26,20 @@ const DATA_DIR =
 const RUNTIME_CONN_FILE = join(PLUGIN_ROOT, '.runtime', 'ls-conn.json');
 const SETTINGS_FILE = join(DATA_DIR, 'settings.json');
 const LAST_STATUS_FILE = join(DATA_DIR, 'last-status.json');
+const AUTO_COMPACT_STATE_FILE = join(DATA_DIR, 'auto-compact-state.json');
 const APP_HTML_FILE = join(__dirname, 'app.html');
 
 const APP_URI = 'ui://limit-pace/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 const FRESH_MS = 15_000;
+const SYNTHETIC_COMPACT_WINDOW_MS = 4_000;
 
 let cachedStatus = null;
 let cachedAt = 0;
 let inflightStatus = null;
 let lastConsumedOpenAt = 0;
+const consumedOpenIds = new Set();
+const pluginCompactAtByConv = new Map();
 
 async function writeAtomic(filePath, content) {
   await mkdir(dirname(filePath), { recursive: true });
@@ -96,6 +100,8 @@ async function candidateConnections() {
 
 async function readConnMetadata() {
   let best = null;
+  let sawPendingOpensField = false;
+  const openMap = new Map();
   for (const connPath of [RUNTIME_CONN_FILE, join(DATA_DIR, 'ls-conn.json')]) {
     if (!existsSync(connPath)) continue;
     try {
@@ -103,14 +109,29 @@ async function readConnMetadata() {
       if (!best || Number(parsed?.updatedAt || 0) >= Number(best?.updatedAt || 0)) {
         best = parsed;
       }
+      if (Array.isArray(parsed?.pendingOpens)) {
+        sawPendingOpensField = true;
+        for (const item of parsed.pendingOpens) {
+          if (item?.id && item?.conversationId && !openMap.has(String(item.id))) {
+            openMap.set(String(item.id), {
+              id: String(item.id),
+              conversationId: String(item.conversationId),
+              at: Number(item.at || 0),
+            });
+          }
+        }
+      }
     } catch {
       // ignore invalid file
     }
   }
+  const pendingOpens = [...openMap.values()].sort((a, b) => a.at - b.at);
   return {
     conversationId: best?.conversationId ? String(best.conversationId) : '',
     lastOpenConversationId: best?.lastOpenConversationId ? String(best.lastOpenConversationId) : '',
     lastOpenAt: Number(best?.lastOpenAt || 0),
+    pendingOpens,
+    sawPendingOpensField,
   };
 }
 
@@ -274,8 +295,24 @@ function parseIsoMs(val) {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+async function readAutoCompactTriggeredMap() {
+  if (!existsSync(AUTO_COMPACT_STATE_FILE)) return null;
+  try {
+    return JSON.parse(await readFile(AUTO_COMPACT_STATE_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function latestPluginCompactMs(conversationId, autoCompactState) {
+  const memAt = Number(pluginCompactAtByConv.get(conversationId) || 0);
+  const diskAt = Number(autoCompactState?.[conversationId]?.triggeredAt || 0);
+  return Math.max(memAt, diskAt);
+}
+
 async function fetchLiveTrajectoryInfo(candidates, { pinnedId = '', fallbackId = '' } = {}) {
   const effectivePinned = pinnedId || process.env.ANTIGRAVITY_CONVERSATION_ID || '';
+  const autoCompactState = effectivePinned ? null : await readAutoCompactTriggeredMap();
   for (const candidate of candidates) {
     try {
       const res = await postLs(candidate, 'GetAllCascadeTrajectories', {});
@@ -299,10 +336,16 @@ async function fetchLiveTrajectoryInfo(candidates, { pinnedId = '', fallbackId =
         const rootId = item?.trajectoryMetadata?.rootConversationId;
         if (rootId && rootId !== id) continue;
         const viewMs = parseIsoMs(item?.annotations?.lastUserViewTime);
-        const inputMs = parseIsoMs(item?.lastUserInputTime);
+        const rawInputMs = parseIsoMs(item?.lastUserInputTime);
         const modMs = parseIsoMs(item?.lastModifiedTime);
+        const compactAt = latestPluginCompactMs(id, autoCompactState);
+        const isSyntheticCompact =
+          compactAt > 0 &&
+          rawInputMs > 0 &&
+          Math.abs(rawInputMs - compactAt) <= SYNTHETIC_COMPACT_WINDOW_MS;
+        const inputMs = isSyntheticCompact ? 0 : rawInputMs;
         const userMs = Math.max(viewMs, inputMs);
-        const score = userMs > 0 ? userMs : modMs;
+        const score = userMs > 0 ? userMs : isSyntheticCompact ? viewMs : modMs;
         if (score > bestScore) {
           bestScore = score;
           bestId = id;
@@ -334,16 +377,33 @@ async function resolveTargetConversation(candidates, { explicitId = '', forOpenT
     pinnedId = process.env.ANTIGRAVITY_CONVERSATION_ID;
   }
 
-  if (
-    !pinnedId &&
-    forOpenTool &&
-    connMeta.lastOpenConversationId &&
-    connMeta.lastOpenAt > 0 &&
-    connMeta.lastOpenAt !== lastConsumedOpenAt &&
-    Date.now() - connMeta.lastOpenAt < 15_000
-  ) {
-    pinnedId = connMeta.lastOpenConversationId;
-    lastConsumedOpenAt = connMeta.lastOpenAt;
+  if (!pinnedId && forOpenTool) {
+    const now = Date.now();
+    const nextOpen = connMeta.pendingOpens.find(
+      (item) =>
+        item.conversationId &&
+        item.at > 0 &&
+        now - item.at < 15_000 &&
+        !consumedOpenIds.has(item.id),
+    );
+    if (nextOpen) {
+      pinnedId = nextOpen.conversationId;
+      consumedOpenIds.add(nextOpen.id);
+      lastConsumedOpenAt = Math.max(lastConsumedOpenAt, nextOpen.at);
+      if (consumedOpenIds.size > 128) {
+        const oldest = consumedOpenIds.values().next().value;
+        consumedOpenIds.delete(oldest);
+      }
+    } else if (
+      !connMeta.sawPendingOpensField &&
+      connMeta.lastOpenConversationId &&
+      connMeta.lastOpenAt > 0 &&
+      connMeta.lastOpenAt !== lastConsumedOpenAt &&
+      now - connMeta.lastOpenAt < 15_000
+    ) {
+      pinnedId = connMeta.lastOpenConversationId;
+      lastConsumedOpenAt = connMeta.lastOpenAt;
+    }
   }
 
   const fallbackId = pinnedId || connMeta.conversationId || '';
@@ -368,7 +428,7 @@ async function readActiveContext(candidates, options = {}) {
     conversationId: resolved.conversationId,
     allowFallback: resolved.allowFallback,
   }).catch(() => null);
-  const ownerId = resolved.pinnedId || ctx?.conversationId || resolved.conversationId || null;
+  const ownerId = resolved.pinnedId || null;
   if (!ctx) {
     return { context: null, ownerConversationId: ownerId };
   }
@@ -441,6 +501,7 @@ async function triggerContextCompaction(explicitId = '') {
           throw sendErr;
         }
       }
+      pluginCompactAtByConv.set(targetId, Date.now());
       return { ok: true, conversationId: targetId };
     } catch (err) {
       lastErr = err;
@@ -473,9 +534,11 @@ async function buildSnapshot({
       pools: status.pools,
       measured,
       context: ctxInfo.context,
-      ...(forOpenTool || conversationId
+      ...(forOpenTool
         ? { ownerConversationId: ctxInfo.ownerConversationId }
-        : {}),
+        : conversationId && ctxInfo.ownerConversationId
+          ? { ownerConversationId: ctxInfo.ownerConversationId }
+          : {}),
       settings,
       generatedAt: cachedAt || now,
       error: null,
@@ -494,9 +557,11 @@ async function buildSnapshot({
       pools,
       measured: pools.map((p) => measurePool(p, now, settings.threshold)),
       context: ctxInfo.context,
-      ...(forOpenTool || conversationId
+      ...(forOpenTool
         ? { ownerConversationId: ctxInfo.ownerConversationId }
-        : {}),
+        : conversationId && ctxInfo.ownerConversationId
+          ? { ownerConversationId: ctxInfo.ownerConversationId }
+          : {}),
       settings,
       generatedAt: fallback?.fetchedAt || cachedAt || now,
       error: formatLsError(err),
