@@ -53,6 +53,20 @@ function lsrpc(method, payload = {}) {
   });
 }
 
+// 0. Ensure built artifacts exist before copying
+const requiredArtifacts = [
+  join(BUILD_ROOT, 'dist', 'server.mjs'),
+  join(BUILD_ROOT, 'dist', 'app.html'),
+  join(BUILD_ROOT, 'plugin', 'hooks', 'save-ls.mjs'),
+  join(BUILD_ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs'),
+];
+const missingArtifacts = requiredArtifacts.filter((p) => !existsSync(p));
+if (missingArtifacts.length > 0) {
+  throw new Error(
+    `Missing built artifact(s):\n${missingArtifacts.map((p) => `  - ${p}`).join('\n')}\nRun "npm ci && npm run build" first.`,
+  );
+}
+
 // 1. Copy plugin files to ~/.gemini/config/plugins/limit-pace
 await mkdir(join(TARGET_DIR, 'dist'), { recursive: true });
 await mkdir(join(TARGET_DIR, 'hooks'), { recursive: true });

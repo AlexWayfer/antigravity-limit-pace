@@ -1,2 +1,5 @@
 node_modules/
 .runtime/
+dist/
+plugin/hooks/save-ls.mjs
+plugin/sidecars/ls_sync/main.mjs
