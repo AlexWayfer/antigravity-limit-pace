@@ -6,6 +6,11 @@
       "env": {
         "PLUGIN_ROOT": "${PLUGIN_ROOT}",
         "PLUGIN_DATA": "${PLUGIN_DATA}"
+      },
+      "tools": {
+        "open_limit_pace": {
+          "eager": true
+        }
       }
     }
   }
