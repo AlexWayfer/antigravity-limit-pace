@@ -8,6 +8,8 @@
   </p>
 
   <p>
+    <a href="https://github.com/AlexWayfer/antigravity-limit-pace/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/AlexWayfer/antigravity-limit-pace/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" /></a>
+    <a href="https://depfu.com/github/AlexWayfer/antigravity-limit-pace"><img alt="Depfu" src="https://img.shields.io/depfu/github/AlexWayfer/antigravity-limit-pace?style=flat-square" /></a>
     <img alt="Antigravity 2.0 Plugin" src="https://img.shields.io/badge/Antigravity-2.0_Plugin-3fb950?style=flat-square" />
     <img alt="Node.js 22+" src="https://img.shields.io/badge/Node.js-22%2B-64748b?style=flat-square" />
     <img alt="Local only" src="https://img.shields.io/badge/Network-Local_only-3b82f6?style=flat-square" />
