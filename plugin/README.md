@@ -14,7 +14,7 @@ Click `⚙` in the widget header to customize:
 
 - **Gemini / Claude**: `Always`, `When close` (yellow or red only), `Never`
 - **Close within, %**: Margin around an even pace (`±%`) where status turns yellow (`0`–`100`, default `0`)
-- **Figures**: `Used / pace` (`11% / 26%`), `Diff` (`-15%`), `Both` (`11% / 26% · -15%`), or `Used` (`11% used`)
+- **Figures**: `Used / pace` (`11% / 26%`), `Deviation` (`-15%`), `Used + deviation` (`11% / 26% · -15%`), or `Used only` (`11% used`)
 - **Indicator**: `Bar`, `Ring`, `Both`, or `None`
 - **Forecast**: Show/hide `57% at reset` / `Runs out in Xh Ym` (shown once 2% of the window has elapsed)
 - **Reset time**: Show/hide `Resets in Xh Ym`

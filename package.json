@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "description": "Live quota usage, even-pace comparison, burn-rate forecast, and context auto-compact plugin for Antigravity.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test --test-timeout=15000 test/*.test.mjs",
+    "install-plugin": "node scripts/install.mjs"
+  },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.25.0",

@@ -4,19 +4,14 @@ import { cp, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BUILD_ROOT = dirname(__dirname);
 const TARGET_DIR = join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace');
 
-const address = process.env.ANTIGRAVITY_LS_ADDRESS;
-const token = process.env.ANTIGRAVITY_CSRF_TOKEN;
-
-if (!address || !token) {
-  throw new Error('Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN');
-}
+const address = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+const token = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+const hasLiveLs = Boolean(address && token);
 
 function lsrpc(method, payload = {}) {
   return new Promise((resolve, reject) => {
@@ -79,6 +74,18 @@ await cp(join(BUILD_ROOT, 'dist', 'app.html'), join(TARGET_DIR, 'dist', 'app.htm
 await cp(join(BUILD_ROOT, 'src'), join(TARGET_DIR, 'src'), { recursive: true, force: true });
 await cp(join(BUILD_ROOT, 'test', 'quota.test.mjs'), join(TARGET_DIR, 'test', 'quota.test.mjs'), { force: true });
 
+// Verify JSON manifests parse cleanly
+JSON.parse(await readFile(join(TARGET_DIR, 'plugin.json'), 'utf8'));
+JSON.parse(await readFile(join(TARGET_DIR, 'mcp_config.json'), 'utf8'));
+JSON.parse(await readFile(join(TARGET_DIR, 'hooks.json'), 'utf8'));
+JSON.parse(await readFile(join(TARGET_DIR, 'sidecars', 'ls_sync', 'sidecar.json'), 'utf8'));
+
+if (!hasLiveLs) {
+  console.log(`Installed Limit Pace plugin files to ${TARGET_DIR}`);
+  console.log('Restart Antigravity (or refresh MCP servers) to activate the plugin.');
+  process.exit(0);
+}
+
 // 2. Seed ls-conn.json so sidebar / side pane works immediately before next sidecar launch
 const connTargets = [join(TARGET_DIR, '.runtime', 'ls-conn.json')];
 const appDataDir =
@@ -125,12 +132,6 @@ for (const connFile of connTargets) {
   await rename(connTmp, connFile);
 }
 
-// Verify JSON manifests parse cleanly
-JSON.parse(await readFile(join(TARGET_DIR, 'plugin.json'), 'utf8'));
-JSON.parse(await readFile(join(TARGET_DIR, 'mcp_config.json'), 'utf8'));
-JSON.parse(await readFile(join(TARGET_DIR, 'hooks.json'), 'utf8'));
-JSON.parse(await readFile(join(TARGET_DIR, 'sidecars', 'ls_sync', 'sidecar.json'), 'utf8'));
-
 // 3. Verify plugin registration via GetAllPlugins and trigger RefreshMcpServers
 const allPlugins = await lsrpc('GetAllPlugins', {});
 const found = (allPlugins.plugins || []).find((p) => p.name === 'limit-pace');
@@ -162,6 +163,16 @@ try {
 
 // 4. End-to-end live verification against the real Language Server using the installed server.mjs
 // Intentionally omit ANTIGRAVITY_LS_ADDRESS from env to verify .runtime/ls-conn.json fallback works on cold sidebar open too!
+let Client;
+let StdioClientTransport;
+try {
+  ({ Client } = await import('@modelcontextprotocol/sdk/client/index.js'));
+  ({ StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js'));
+} catch {
+  console.log(`Installed Limit Pace plugin files to ${TARGET_DIR} (skipped live smoke test: @modelcontextprotocol/sdk not installed).`);
+  process.exit(0);
+}
+
 const cleanEnv = { ...process.env, PLUGIN_ROOT: TARGET_DIR };
 delete cleanEnv.ANTIGRAVITY_LS_ADDRESS;
 delete cleanEnv.ANTIGRAVITY_CSRF_TOKEN;
