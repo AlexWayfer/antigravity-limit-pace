@@ -1,7 +1,7 @@
 {
   "name": "limit-pace",
   "displayName": "Limit Pace",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "Live quota usage, even-pace comparison, burn-rate forecast, and context auto-compact for Gemini and Claude pools in the side pane and sidebar.",
   "logo": "assets/logo.svg",
   "author": {

@@ -37894,7 +37894,7 @@ async function readAppHtml() {
   }
   return lastHtml;
 }
-var APP_VERSION = true ? "0.1.0" : "0.0.0-dev";
+var APP_VERSION = true ? "1.1.0" : "0.0.0-dev";
 var server = new McpServer({
   name: "limit-pace",
   version: APP_VERSION
