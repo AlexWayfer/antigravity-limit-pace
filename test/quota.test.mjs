@@ -346,3 +346,18 @@ test('defaults contextCompactK to 150 and autoCompact to true, and normalizes ov
   assert.ok(appHtml.includes('Auto-compact'), 'Bundled UI should include Auto-compact setting');
   assert.ok(appHtml.includes('toggle-auto-compact'), 'Bundled UI should include quick auto-compact toggle');
 });
+
+test('defaults showCompactionCount to true and normalizes boolean overrides', async () => {
+  assert.equal(DEFAULT_SETTINGS.showCompactionCount, true);
+  assert.equal(normalizeSettings({}).showCompactionCount, true);
+  assert.equal(normalizeSettings({ showCompactionCount: false }).showCompactionCount, false);
+  assert.equal(normalizeSettings({ showCompactionCount: 'off' }).showCompactionCount, true);
+
+  const { dirname, join } = await import('node:path');
+  const { readFile } = await import('node:fs/promises');
+  const { fileURLToPath } = await import('node:url');
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const appHtml = await readFile(join(root, 'dist', 'app.html'), 'utf8');
+  assert.ok(appHtml.includes('Compaction count'), 'Bundled UI should include Compaction count setting');
+  assert.ok(appHtml.includes('showCompactionCount'), 'Bundled UI should wire showCompactionCount setting');
+});

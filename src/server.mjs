@@ -602,8 +602,12 @@ function summaryText(snap) {
     const compactLabel = snap.settings.autoCompact ? 'auto-compact' : 'compact';
     const compactNote =
       cm.compactTokens > 0 ? ` · ${compactLabel} ~${formatTokens(cm.compactTokens)}` : '';
+    const countNote =
+      snap.settings.showCompactionCount && cm.compactionCount > 0
+        ? ` · compacted ${cm.compactionCount} ${cm.compactionCount === 1 ? 'time' : 'times'}`
+        : '';
     lines.push(
-      `Context (${cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}`,
+      `Context (${cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}${countNote}`,
     );
   }
   return lines.join('\n');
@@ -730,6 +734,7 @@ server.registerTool(
       showContext: z.boolean().optional(),
       contextCompactK: z.number().optional(),
       autoCompact: z.boolean().optional(),
+      showCompactionCount: z.boolean().optional(),
       conversationId: z.string().optional(),
     },
     annotations: {

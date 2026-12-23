@@ -52,6 +52,40 @@ function isCompactUserInput(content) {
 }
 
 /**
+ * Return true when a transcript JSONL entry represents a completed context compaction checkpoint.
+ */
+export function isCompactionCheckpoint(entry) {
+  if (!entry || entry.type !== 'CHECKPOINT' || typeof entry.output_tokens !== 'number') {
+    return false;
+  }
+  const status = String(entry.status ?? '').toUpperCase();
+  return status !== 'FAILED' && status !== 'CANCELLED' && status !== 'CANCELED';
+}
+
+/**
+ * Count completed CHECKPOINT compaction entries in a transcript.jsonl chunk.
+ */
+export function countTranscriptCompactions(jsonlText) {
+  if (typeof jsonlText !== 'string' || !jsonlText.includes('CHECKPOINT')) return 0;
+  const lines = jsonlText.split(/\r?\n/);
+  let count = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.includes('CHECKPOINT')) continue;
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      if (isCompactionCheckpoint(JSON.parse(trimmed))) {
+        count += 1;
+      }
+    } catch {
+      // ignore malformed line
+    }
+  }
+  return count;
+}
+
+/**
  * Extract the latest PLANNER_RESPONSE or CHECKPOINT token usage from transcript.jsonl text.
  */
 export function parseTranscriptContext(jsonlText) {
@@ -82,7 +116,7 @@ export function parseTranscriptContext(jsonlText) {
     }
 
     const type = entry?.type;
-    if (type === 'CHECKPOINT' && typeof entry?.output_tokens === 'number') {
+    if (isCompactionCheckpoint(entry)) {
       const outputTokens = Math.max(0, Number(entry.output_tokens) || 0);
       result = {
         model: entry.model ? String(entry.model) : null,
@@ -147,6 +181,7 @@ export function parseTranscriptContext(jsonlText) {
 
   if (!result) return null;
   result.maxTokens = inferModelContextLimit(result.model);
+  result.compactionCount = countTranscriptCompactions(jsonlText);
   return result;
 }
 
@@ -174,6 +209,8 @@ export function measureContext(ctx, compactThresholdK = DEFAULT_COMPACT_K) {
     currentTokens,
     maxTokens,
     compactTokens,
+    targetTokens: ceiling,
+    compactionCount: Math.max(0, Math.round(Number(ctx?.compactionCount) || 0)),
     usedPct,
     usedRounded: Math.round(usedPct),
     compactPct,

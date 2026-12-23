@@ -216,6 +216,10 @@ function renderSettings() {
         <span class="setting-label">Auto-compact</span>
         ${segButtons('autoCompact', ['on', 'off'], s.autoCompact ? 'on' : 'off', { on: 'On', off: 'Off' })}
       </div>
+      <div class="setting-row">
+        <span class="setting-label">Compaction count</span>
+        ${segButtons('showCompactionCount', ['on', 'off'], s.showCompactionCount ? 'on' : 'off', { on: 'On', off: 'Off' })}
+      </div>
     </section>
   `;
 }
@@ -275,6 +279,10 @@ function renderCompactButton(cm) {
   );
 }
 
+function formatCompactionCount(count) {
+  return count === 1 ? 'Compacted 1 time' : `Compacted ${count} times`;
+}
+
 function renderContextSection(s) {
   if (!s.showContext || !snapshot?.context) return '';
   const cm = measureContext(snapshot.context, s.contextCompactK);
@@ -284,7 +292,11 @@ function renderContextSection(s) {
   const compactModeLabel = s.autoCompact ? 'auto-compact' : 'compact';
   const compactNote =
     cm.compactTokens > 0 ? `, ${compactModeLabel} ~${formatTokens(cm.compactTokens)}` : '';
-  const tooltip = `Context (${cm.model || cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}`;
+  const countNote =
+    s.showCompactionCount && cm.compactionCount > 0
+      ? `, compacted ${cm.compactionCount} ${cm.compactionCount === 1 ? 'time' : 'times'}`
+      : '';
+  const tooltip = `Context (${cm.model || cm.familyLabel}): ${formatTokens(cm.currentTokens)} / ${formatTokens(cm.maxTokens)} (${cm.usedRounded}%)${compactNote}${countNote}`;
 
   const ringHtml = showRing
     ? renderRingSvg(cm.usedPct, cm.compactPct ?? 0, cm.level, tooltip, cm.compactPct !== null)
@@ -307,12 +319,11 @@ function renderContextSection(s) {
       : '';
 
   let compactStatusHtml = '';
-  if (cm.justCompacted) {
+  if (s.showCompactionCount && cm.compactionCount > 0) {
+    const statusCls = cm.justCompacted ? 'ok' : 'sub';
+    compactStatusHtml = `<span class="forecast ${statusCls}">${esc(formatCompactionCount(cm.compactionCount))}</span>`;
+  } else if (cm.justCompacted) {
     compactStatusHtml = `<span class="forecast ok">Compacted</span>`;
-  } else if (cm.compactRatioPct !== null) {
-    const ratioCls =
-      cm.compactRatioPct >= 100 ? 'danger' : cm.compactRatioPct >= 80 ? 'sub' : 'muted';
-    compactStatusHtml = `<span class="forecast ${ratioCls}">${cm.compactRatioPct}% of compact</span>`;
   }
 
   return `
@@ -322,7 +333,7 @@ function renderContextSection(s) {
           <div class="pool-title">
             ${ringHtml}
             <span class="label">Context</span>
-            <span class="win-pill" title="${esc(cm.model || cm.familyLabel)}">${esc(cm.familyLabel)}</span>
+            <span class="win-pill" title="${esc(cm.model || cm.familyLabel)}">${esc(cm.familyLabel)} · ${esc(formatTokens(cm.maxTokens))}</span>
           </div>
           <div class="ctx-right">
             ${compactHeaderHtml}
@@ -332,7 +343,7 @@ function renderContextSection(s) {
         ${barHtml}
         <div class="row bottom-row">
           <div class="figures">
-            <span class="num ${cls}">${esc(formatTokens(cm.currentTokens))}</span><span class="sub"> / ${esc(formatTokens(cm.maxTokens))} · ${cm.usedRounded}%</span>
+            <span class="num ${cls}">${esc(formatTokens(cm.currentTokens))}</span><span class="sub"> / ${esc(formatTokens(cm.targetTokens))}</span>
           </div>
           ${compactStatusHtml}
         </div>
@@ -618,7 +629,8 @@ document.addEventListener('click', (e) => {
       field === 'showForecast' ||
       field === 'showReset' ||
       field === 'showContext' ||
-      field === 'autoCompact'
+      field === 'autoCompact' ||
+      field === 'showCompactionCount'
     ) {
       void updateSetting({ [field]: rawVal === 'on' });
     } else {

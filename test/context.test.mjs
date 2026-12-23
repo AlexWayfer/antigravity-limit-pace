@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   DEFAULT_COMPACT_K,
+  countTranscriptCompactions,
   formatTokens,
   inferModelContextLimit,
   measureContext,
@@ -234,6 +235,130 @@ test('readConversationContext reads specified conversationId or falls back to ne
 
     const latest = await readConversationContext({ brainDir: brain });
     assert.ok(latest.currentTokens > 0);
+  } finally {
+    await rm(brain, { recursive: true, force: true });
+  }
+});
+
+test('countTranscriptCompactions and measureContext expose compactionCount and targetTokens', () => {
+  const zeroJsonl = JSON.stringify({
+    step_index: 1,
+    type: 'PLANNER_RESPONSE',
+    model: 'gemini-4-carbon-medium',
+    input_tokens: 10_000,
+    cache_read_tokens: 50_000,
+    output_tokens: 500,
+  });
+  assert.equal(countTranscriptCompactions(zeroJsonl), 0);
+  assert.equal(parseTranscriptContext(zeroJsonl).compactionCount, 0);
+
+  const multiJsonl = [
+    JSON.stringify({ type: 'CHECKPOINT', status: 'DONE', output_tokens: 8_100 }),
+    JSON.stringify({ type: 'CHECKPOINT', status: 'FAILED', output_tokens: 0 }),
+    JSON.stringify({ type: 'CHECKPOINT', output_tokens: 9_200 }),
+    JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      model: 'gemini-4-carbon-medium',
+      input_tokens: 3_900,
+      cache_read_tokens: 59_000,
+      output_tokens: 1_000,
+    }),
+  ].join('\n');
+  assert.equal(countTranscriptCompactions(multiJsonl), 2);
+  const parsed = parseTranscriptContext(multiJsonl);
+  assert.equal(parsed.compactionCount, 2);
+
+  const mGemini = measureContext(parsed, 180);
+  assert.equal(mGemini.targetTokens, 180_000);
+  assert.equal(mGemini.compactionCount, 2);
+
+  const mNoThreshold = measureContext(parsed, 0);
+  assert.equal(mNoThreshold.targetTokens, 1_000_000);
+
+  const mClaudeCapped = measureContext(
+    { model: 'claude-sonnet-4-6', currentTokens: 120_000, compactionCount: 1 },
+    250,
+  );
+  assert.equal(mClaudeCapped.targetTokens, 200_000);
+  assert.equal(mClaudeCapped.compactionCount, 1);
+
+  const mClaudeUnder = measureContext(
+    { model: 'claude-sonnet-4-6', currentTokens: 120_000, compactionCount: 0 },
+    150,
+  );
+  assert.equal(mClaudeUnder.targetTokens, 150_000);
+  assert.equal(mClaudeUnder.compactionCount, 0);
+});
+
+test('readConversationContext counts compactions across transcripts > 512 KB and updates incrementally', async () => {
+  const brain = await mkdtemp(join(tmpdir(), 'limit-pace-large-brain-'));
+  try {
+    const logsDir = join(brain, 'conv-large', '.system_generated', 'logs');
+    await mkdir(logsDir, { recursive: true });
+    const transcriptPath = join(logsDir, 'transcript.jsonl');
+
+    const filler = 'x'.repeat(32_000);
+    const lines = [
+      JSON.stringify({ step_index: 1, type: 'CHECKPOINT', status: 'DONE', output_tokens: 7_000 }),
+      JSON.stringify({ step_index: 2, type: 'CHECKPOINT', status: 'DONE', output_tokens: 8_500 }),
+    ];
+    for (let i = 0; i < 20; i += 1) {
+      lines.push(JSON.stringify({ step_index: 10 + i, type: 'GENERIC', content: filler }));
+    }
+    lines.push(JSON.stringify({ step_index: 40, type: 'CHECKPOINT', status: 'DONE', output_tokens: 9_100 }));
+    lines.push(
+      JSON.stringify({
+        step_index: 41,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-medium',
+        input_tokens: 3_900,
+        cache_read_tokens: 59_000,
+        output_tokens: 1_000,
+      }),
+    );
+
+    await writeFile(transcriptPath, lines.join('\n') + '\n', 'utf8');
+
+    const first = await readConversationContext({ brainDir: brain, conversationId: 'conv-large' });
+    assert.equal(first.currentTokens, 63_900);
+    assert.equal(first.compactionCount, 3);
+
+    await appendFile(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 42, type: 'CHECKPOINT', status: 'DONE', output_tokens: 10_200 }),
+        JSON.stringify({
+          step_index: 43,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-carbon-medium',
+          input_tokens: 2_000,
+          cache_read_tokens: 10_200,
+          output_tokens: 800,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const second = await readConversationContext({ brainDir: brain, conversationId: 'conv-large' });
+    assert.equal(second.currentTokens, 13_000);
+    assert.equal(second.compactionCount, 4);
+
+    await writeFile(
+      transcriptPath,
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-carbon-medium',
+        input_tokens: 4_000,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+      }) + '\n',
+      'utf8',
+    );
+
+    const reset = await readConversationContext({ brainDir: brain, conversationId: 'conv-large' });
+    assert.equal(reset.currentTokens, 4_500);
+    assert.equal(reset.compactionCount, 0);
   } finally {
     await rm(brain, { recursive: true, force: true });
   }

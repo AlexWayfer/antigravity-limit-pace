@@ -492,3 +492,103 @@ test('server leaves entrypoint open_limit_pace unpinned, queues parallel PreTool
     await rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('app-client renders Context window pill, actual/threshold figures without percent, and configurable compaction count', async () => {
+  let latestSnap = {
+    ok: true,
+    plan: 'Google AI Ultra',
+    pools: [],
+    measured: [],
+    context: {
+      conversationId: 'conv-ui-1',
+      model: 'gemini-4-carbon-medium',
+      currentTokens: 63_900,
+      maxTokens: 1_000_000,
+      compactionCount: 0,
+      justCompacted: false,
+      compactInFlight: false,
+      isBusy: false,
+    },
+    settings: {
+      showContext: true,
+      contextCompactK: 180,
+      autoCompact: true,
+      showCompactionCount: true,
+    },
+    generatedAt: Date.now(),
+  };
+
+  const harness = await createClientHarness({
+    hostCapabilities: { serverTools: {} },
+    toolHandler: async (req) => {
+      if (req.name === 'save_settings') {
+        const { conversationId: _cid, ...patch } = req.arguments || {};
+        latestSnap = {
+          ...latestSnap,
+          settings: { ...latestSnap.settings, ...patch },
+          generatedAt: Date.now(),
+        };
+      }
+      return { structuredContent: latestSnap };
+    },
+  });
+
+  // 1. Fresh session (compactionCount = 0): header pill shows Gemini · 1M, left shows 63.9K / 180K without %, right is empty
+  harness.app.ontoolresult({ structuredContent: latestSnap });
+  let html = harness.slots['metrics-slot'].innerHTML;
+  assert.match(html, /Gemini · 1M/);
+  assert.match(html, />63\.9K<\/span><span class="sub"> \/ 180K<\/span>/);
+  assert.doesNotMatch(html, /of compact/);
+  assert.doesNotMatch(html, /Compacted/);
+
+  // 2. 1 compaction -> "Compacted 1 time"
+  latestSnap = {
+    ...latestSnap,
+    context: { ...latestSnap.context, compactionCount: 1 },
+    generatedAt: Date.now() + 10,
+  };
+  harness.app.ontoolresult({ structuredContent: latestSnap });
+  html = harness.slots['metrics-slot'].innerHTML;
+  assert.match(html, /Compacted 1 time\b/);
+
+  // 3. 2 compactions -> "Compacted 2 times"
+  latestSnap = {
+    ...latestSnap,
+    context: { ...latestSnap.context, compactionCount: 2 },
+    generatedAt: Date.now() + 20,
+  };
+  harness.app.ontoolresult({ structuredContent: latestSnap });
+  html = harness.slots['metrics-slot'].innerHTML;
+  assert.match(html, /Compacted 2 times\b/);
+
+  // 4. Toggle showCompactionCount off via Settings UI -> persists setting and hides count
+  await harness.clickAction('toggle-settings');
+  assert.match(harness.slots['settings-slot'].innerHTML, /Compaction count/);
+  await harness.clickSeg('showCompactionCount', 'off');
+  const saveCall = harness.calls.find((c) => c.name === 'save_settings');
+  assert.equal(saveCall?.arguments?.showCompactionCount, false);
+  html = harness.slots['metrics-slot'].innerHTML;
+  assert.doesNotMatch(html, /Compacted 2 times/);
+
+  // 5. Even with showCompactionCount off, transient justCompacted still displays "Compacted" without count
+  latestSnap = {
+    ...latestSnap,
+    context: { ...latestSnap.context, justCompacted: true, compactionCount: 2 },
+    generatedAt: Date.now() + 30,
+  };
+  harness.app.ontoolresult({ structuredContent: latestSnap });
+  html = harness.slots['metrics-slot'].innerHTML;
+  assert.match(html, />Compacted<\/span>/);
+  assert.doesNotMatch(html, /2 times/);
+
+  // 6. When contextCompactK = 0, bottom-left falls back to maxTokens (63.9K / 1M)
+  latestSnap = {
+    ...latestSnap,
+    context: { ...latestSnap.context, justCompacted: false, compactionCount: 0 },
+    settings: { ...latestSnap.settings, contextCompactK: 0, showCompactionCount: true },
+    generatedAt: Date.now() + 40,
+  };
+  harness.app.ontoolresult({ structuredContent: latestSnap });
+  html = harness.slots['metrics-slot'].innerHTML;
+  assert.match(html, />63\.9K<\/span><span class="sub"> \/ 1M<\/span>/);
+});

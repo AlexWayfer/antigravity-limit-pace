@@ -297,13 +297,17 @@ test('includes active conversation context in snapshot and persists context sett
   await mkdir(join(tmpBrain, convId, '.system_generated', 'logs'), { recursive: true });
   await writeFile(
     join(tmpBrain, convId, '.system_generated', 'logs', 'transcript.jsonl'),
-    JSON.stringify({
-      type: 'PLANNER_RESPONSE',
-      model: 'gemini-4-hydrogen-medium',
-      input_tokens: 4000,
-      cache_read_tokens: 40000,
-      output_tokens: 500,
-    }) + '\n',
+    [
+      JSON.stringify({ type: 'CHECKPOINT', status: 'DONE', output_tokens: 8_200 }),
+      JSON.stringify({ type: 'CHECKPOINT', status: 'DONE', output_tokens: 9_100 }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-hydrogen-medium',
+        input_tokens: 4000,
+        cache_read_tokens: 40000,
+        output_tokens: 500,
+      }),
+    ].join('\n') + '\n',
     'utf8',
   );
 
@@ -385,8 +389,10 @@ test('includes active conversation context in snapshot and persists context sett
     const res = await client.callTool({ name: 'open_limit_pace', arguments: {} });
     assert.equal(res.structuredContent?.context?.currentTokens, 44500);
     assert.equal(res.structuredContent?.context?.maxTokens, 1_000_000);
+    assert.equal(res.structuredContent?.context?.compactionCount, 2);
     assert.equal(res.structuredContent?.context?.isBusy, false);
     assert.match(res.content?.[0]?.text || '', /Context \(Gemini\): 44\.5K \/ 1M/);
+    assert.match(res.content?.[0]?.text || '', /compacted 2 times/);
 
     // Busy turn blocks compact_context
     cascadeStatus = 'CASCADE_RUN_STATUS_RUNNING';
@@ -408,6 +414,13 @@ test('includes active conversation context in snapshot and persists context sett
       icon: 'collapse_all',
     });
 
+    const hideCount = await client.callTool({
+      name: 'save_settings',
+      arguments: { showCompactionCount: false },
+    });
+    assert.equal(hideCount.structuredContent?.settings?.showCompactionCount, false);
+    assert.doesNotMatch(hideCount.content?.[0]?.text || '', /compacted 2 times/);
+
     const saved = await client.callTool({
       name: 'save_settings',
       arguments: { showContext: false, contextCompactK: 300, autoCompact: false },
@@ -415,6 +428,7 @@ test('includes active conversation context in snapshot and persists context sett
     assert.equal(saved.structuredContent?.settings?.showContext, false);
     assert.equal(saved.structuredContent?.settings?.contextCompactK, 300);
     assert.equal(saved.structuredContent?.settings?.autoCompact, false);
+    assert.equal(saved.structuredContent?.settings?.showCompactionCount, false);
   } finally {
     await client.close().catch(() => {});
     mockLs.close();

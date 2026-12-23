@@ -88,6 +88,7 @@ Click `⚙` in the widget header to customize:
 | **Context** | On / Off | `On` | Show live conversation token meter and manual `/compact` button |
 | **Compact at, K** | `0`–`1000` | `150` | Context token threshold in thousands (`0` disables the threshold) |
 | **Auto-compact** | On / Off | `On` | Auto-run native `/compact` after a finished turn crosses `Compact at, K` |
+| **Compaction count** | On / Off | `On` | Show how many times the active session has been compacted (`Compacted N times`, hidden at `0`) |
 
 All settings persist locally on disk across conversations and restarts.
 

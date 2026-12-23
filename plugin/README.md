@@ -21,5 +21,6 @@ Click `⚙` in the widget header to customize:
 - **Context**: Show/hide live conversation context token meter and manual `/compact` button
 - **Compact at, K**: Context token threshold (`0`–`1000`K, default `150`K; `0` disables the threshold)
 - **Auto-compact**: Automatically run native `/compact` right after a finished turn crosses `Compact at, K` (default `On`; can also be toggled from the `Auto ~150K` pill on the Context card)
+- **Compaction count**: Show/hide how many times the active conversation has been compacted (`Compacted N times`, default `On`, hidden when `0`)
 
 All settings persist locally on disk across conversations and app restarts. Nothing is sent over the network.

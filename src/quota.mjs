@@ -19,6 +19,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   showContext: true,
   contextCompactK: 150,
   autoCompact: true,
+  showCompactionCount: true,
 });
 
 function toChoice(value, allowed, fallback) {
@@ -48,6 +49,10 @@ export function normalizeSettings(raw = {}) {
     showContext: typeof src.showContext === 'boolean' ? src.showContext : DEFAULT_SETTINGS.showContext,
     contextCompactK: toCompactK(src.contextCompactK ?? DEFAULT_SETTINGS.contextCompactK),
     autoCompact: typeof src.autoCompact === 'boolean' ? src.autoCompact : DEFAULT_SETTINGS.autoCompact,
+    showCompactionCount:
+      typeof src.showCompactionCount === 'boolean'
+        ? src.showCompactionCount
+        : DEFAULT_SETTINGS.showCompactionCount,
   };
 }
 
