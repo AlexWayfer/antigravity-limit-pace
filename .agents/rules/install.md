@@ -1,3 +1,7 @@
+---
+trigger: always_on
+---
+
 # Project Rules
 
 ## Installing the plugin in Antigravity
