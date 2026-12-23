@@ -630,9 +630,10 @@ async function readAppHtml() {
   return lastHtml;
 }
 
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.0.0-dev';
 const server = new McpServer({
   name: 'limit-pace',
-  version: '0.1.0',
+  version: APP_VERSION,
 });
 
 server.registerResource(

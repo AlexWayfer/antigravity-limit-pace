@@ -6,6 +6,7 @@ import esbuild from 'esbuild';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = dirname(__dirname);
 const DIST = join(ROOT, 'dist');
+const { version: APP_VERSION } = JSON.parse(await readFile(join(ROOT, 'plugin.json'), 'utf8'));
 
 await mkdir(DIST, { recursive: true });
 
@@ -18,6 +19,9 @@ const clientResult = await esbuild.build({
   platform: 'browser',
   target: ['es2022'],
   minify: true,
+  define: {
+    __APP_VERSION__: JSON.stringify(APP_VERSION),
+  },
 });
 
 const clientJs = clientResult.outputFiles[0].text;
@@ -34,6 +38,9 @@ await esbuild.build({
   format: 'esm',
   platform: 'node',
   target: ['node22'],
+  define: {
+    __APP_VERSION__: JSON.stringify(APP_VERSION),
+  },
   banner: {
     js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);",
   },

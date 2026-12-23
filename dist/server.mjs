@@ -37894,9 +37894,10 @@ async function readAppHtml() {
   }
   return lastHtml;
 }
+var APP_VERSION = true ? "0.1.0" : "0.0.0-dev";
 var server = new McpServer({
   name: "limit-pace",
-  version: "0.1.0"
+  version: APP_VERSION
 });
 server.registerResource(
   "Limit Pace UI",

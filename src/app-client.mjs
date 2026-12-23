@@ -18,7 +18,8 @@ import { formatTokens, measureContext } from './context-metrics.mjs';
 const POLL_MS = 60_000;
 const TICK_MS = 15_000;
 
-const app = new App({ name: 'Limit Pace', version: '0.1.0' }, {});
+const APP_VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '0.0.0-dev';
+const app = new App({ name: 'Limit Pace', version: APP_VERSION }, {});
 
 let snapshot = null;
 let settingsOpen = false;
