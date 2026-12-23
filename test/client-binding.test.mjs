@@ -394,7 +394,7 @@ test('server leaves entrypoint open_limit_pace unpinned, queues parallel PreTool
     new Promise((resolve, reject) => {
       const envCopy = { ...process.env };
       delete envCopy.ANTIGRAVITY_CONVERSATION_ID;
-      const child = spawn(process.execPath, [join(ROOT, 'plugin', 'hooks', 'save-ls.mjs')], {
+      const child = spawn(process.execPath, [join(ROOT, 'hooks', 'save-ls.mjs')], {
         env: {
           ...envCopy,
           PLUGIN_ROOT: tmpRoot,

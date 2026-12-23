@@ -2,12 +2,18 @@ import http from 'node:http';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BUILD_ROOT = dirname(__dirname);
-const TARGET_DIR = join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace');
+const PLUGINS_BASE = join(homedir(), '.gemini', 'config', 'plugins');
+const TARGET_DIR = existsSync(join(PLUGINS_BASE, 'limit-pace'))
+  ? join(PLUGINS_BASE, 'limit-pace')
+  : existsSync(join(PLUGINS_BASE, 'antigravity-limit-pace'))
+    ? join(PLUGINS_BASE, 'antigravity-limit-pace')
+    : join(PLUGINS_BASE, 'limit-pace');
+const IS_IN_PLACE = resolve(BUILD_ROOT).toLowerCase() === resolve(TARGET_DIR).toLowerCase();
 
 const address = process.env.ANTIGRAVITY_LS_ADDRESS || '';
 const token = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
@@ -57,8 +63,8 @@ function lsrpc(method, payload = {}) {
 const requiredArtifacts = [
   join(BUILD_ROOT, 'dist', 'server.mjs'),
   join(BUILD_ROOT, 'dist', 'app.html'),
-  join(BUILD_ROOT, 'plugin', 'hooks', 'save-ls.mjs'),
-  join(BUILD_ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs'),
+  join(BUILD_ROOT, 'hooks', 'save-ls.mjs'),
+  join(BUILD_ROOT, 'sidecars', 'ls_sync', 'main.mjs'),
 ];
 const missingArtifacts = requiredArtifacts.filter((p) => !existsSync(p));
 if (missingArtifacts.length > 0) {
@@ -67,26 +73,24 @@ if (missingArtifacts.length > 0) {
   );
 }
 
-// 1. Copy plugin files to ~/.gemini/config/plugins/limit-pace
-await mkdir(join(TARGET_DIR, 'dist'), { recursive: true });
-await mkdir(join(TARGET_DIR, 'hooks'), { recursive: true });
-await mkdir(join(TARGET_DIR, 'sidecars', 'ls_sync'), { recursive: true });
-await mkdir(join(TARGET_DIR, 'assets'), { recursive: true });
-await mkdir(join(TARGET_DIR, 'src'), { recursive: true });
-await mkdir(join(TARGET_DIR, 'test'), { recursive: true });
+// 1. Copy plugin files to ~/.gemini/config/plugins/<dir> (skipped when running directly inside TARGET_DIR)
 await mkdir(join(TARGET_DIR, '.runtime'), { recursive: true });
+if (!IS_IN_PLACE) {
+  await mkdir(join(TARGET_DIR, 'dist'), { recursive: true });
+  await mkdir(join(TARGET_DIR, 'hooks'), { recursive: true });
+  await mkdir(join(TARGET_DIR, 'sidecars', 'ls_sync'), { recursive: true });
+  await mkdir(join(TARGET_DIR, 'assets'), { recursive: true });
 
-for (const name of ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md']) {
-  await cp(join(BUILD_ROOT, 'plugin', name), join(TARGET_DIR, name), { force: true });
+  for (const name of ['plugin.json', 'mcp_config.json', 'hooks.json', 'README.md', 'LICENSE']) {
+    await cp(join(BUILD_ROOT, name), join(TARGET_DIR, name), { force: true });
+  }
+  await cp(join(BUILD_ROOT, 'hooks', 'save-ls.mjs'), join(TARGET_DIR, 'hooks', 'save-ls.mjs'), { force: true });
+  await cp(join(BUILD_ROOT, 'sidecars', 'ls_sync', 'sidecar.json'), join(TARGET_DIR, 'sidecars', 'ls_sync', 'sidecar.json'), { force: true });
+  await cp(join(BUILD_ROOT, 'sidecars', 'ls_sync', 'main.mjs'), join(TARGET_DIR, 'sidecars', 'ls_sync', 'main.mjs'), { force: true });
+  await cp(join(BUILD_ROOT, 'assets', 'logo.svg'), join(TARGET_DIR, 'assets', 'logo.svg'), { force: true });
+  await cp(join(BUILD_ROOT, 'dist', 'server.mjs'), join(TARGET_DIR, 'dist', 'server.mjs'), { force: true });
+  await cp(join(BUILD_ROOT, 'dist', 'app.html'), join(TARGET_DIR, 'dist', 'app.html'), { force: true });
 }
-await cp(join(BUILD_ROOT, 'plugin', 'hooks', 'save-ls.mjs'), join(TARGET_DIR, 'hooks', 'save-ls.mjs'), { force: true });
-await cp(join(BUILD_ROOT, 'plugin', 'sidecars', 'ls_sync', 'sidecar.json'), join(TARGET_DIR, 'sidecars', 'ls_sync', 'sidecar.json'), { force: true });
-await cp(join(BUILD_ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs'), join(TARGET_DIR, 'sidecars', 'ls_sync', 'main.mjs'), { force: true });
-await cp(join(BUILD_ROOT, 'plugin', 'assets', 'logo.svg'), join(TARGET_DIR, 'assets', 'logo.svg'), { force: true });
-await cp(join(BUILD_ROOT, 'dist', 'server.mjs'), join(TARGET_DIR, 'dist', 'server.mjs'), { force: true });
-await cp(join(BUILD_ROOT, 'dist', 'app.html'), join(TARGET_DIR, 'dist', 'app.html'), { force: true });
-await cp(join(BUILD_ROOT, 'src'), join(TARGET_DIR, 'src'), { recursive: true, force: true });
-await cp(join(BUILD_ROOT, 'test', 'quota.test.mjs'), join(TARGET_DIR, 'test', 'quota.test.mjs'), { force: true });
 
 // Verify JSON manifests parse cleanly
 JSON.parse(await readFile(join(TARGET_DIR, 'plugin.json'), 'utf8'));
@@ -104,9 +108,11 @@ if (!hasLiveLs) {
 const connTargets = [join(TARGET_DIR, '.runtime', 'ls-conn.json')];
 const appDataDir =
   process.env.ANTIGRAVITY_APP_DATA_DIR || join(homedir(), '.gemini', 'antigravity');
-const appPluginData = join(appDataDir, 'plugin_data', 'limit-pace');
-if (existsSync(appPluginData)) {
-  connTargets.push(join(appPluginData, 'ls-conn.json'));
+for (const dataName of new Set(['limit-pace', basename(TARGET_DIR)])) {
+  const appPluginData = join(appDataDir, 'plugin_data', dataName);
+  if (existsSync(appPluginData)) {
+    connTargets.push(join(appPluginData, 'ls-conn.json'));
+  }
 }
 
 let prevConn = null;

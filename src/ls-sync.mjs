@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  candidatePluginDataDirs,
   cleanEnvPath,
   drainAutoCompactQueue,
   resolveAutoCompactStateDir,
@@ -22,9 +23,10 @@ function resolveTargetPaths() {
   }
   const appDataDir =
     cleanEnvPath(process.env.ANTIGRAVITY_APP_DATA_DIR) || join(homedir(), '.gemini', 'antigravity');
-  const defaultPluginData = join(appDataDir, 'plugin_data', 'limit-pace');
-  if (existsSync(defaultPluginData)) {
-    paths.add(join(defaultPluginData, 'ls-conn.json'));
+  for (const dataDir of candidatePluginDataDirs(appDataDir, pluginRoot)) {
+    if (existsSync(dataDir)) {
+      paths.add(join(dataDir, 'ls-conn.json'));
+    }
   }
   return [...paths];
 }

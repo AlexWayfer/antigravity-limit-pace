@@ -2,12 +2,14 @@
   "name": "limit-pace",
   "displayName": "Limit Pace",
   "version": "0.1.0",
-  "description": "Live quota usage, even-pace comparison, and burn-rate forecast for Gemini and Claude pools in the side pane and sidebar.",
+  "description": "Live quota usage, even-pace comparison, burn-rate forecast, and context auto-compact for Gemini and Claude pools in the side pane and sidebar.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "AlexWayfer",
     "url": "https://github.com/AlexWayfer"
   },
+  "homepage": "https://github.com/AlexWayfer/antigravity-limit-pace",
+  "repository": "https://github.com/AlexWayfer/antigravity-limit-pace",
   "suggestedPrompts": [
     "Open Limit Pace beside this chat",
     "How much of my quota is left vs even pace?",

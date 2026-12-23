@@ -2,18 +2,40 @@ import http from 'node:http';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { parseTranscriptContext } from './context-metrics.mjs';
 import { DEFAULT_SETTINGS, normalizeSettings } from './quota.mjs';
 
 const TAIL_BYTES = 512 * 1024;
 const PENDING_TTL_MS = 60_000;
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const PLUGIN_DIR_NAMES = ['limit-pace', 'antigravity-limit-pace'];
 
 export function cleanEnvPath(val) {
   const str = String(val ?? '').trim();
   if (!str || str.startsWith('${')) return '';
   return str;
+}
+
+export function resolveInstalledPluginRoot(env = process.env) {
+  const fromEnv = cleanEnvPath(env.PLUGIN_ROOT) || cleanEnvPath(env.AGY_PLUGIN_ROOT);
+  if (fromEnv) return fromEnv;
+  const geminiHome = cleanEnvPath(env.GEMINI_HOME);
+  const pluginsBase = geminiHome
+    ? join(geminiHome, 'config', 'plugins')
+    : join(homedir(), '.gemini', 'config', 'plugins');
+  for (const dirName of PLUGIN_DIR_NAMES) {
+    const candidate = join(pluginsBase, dirName);
+    if (existsSync(candidate)) return candidate;
+  }
+  return join(pluginsBase, 'limit-pace');
+}
+
+export function candidatePluginDataDirs(appDir, root = '') {
+  const names = new Set(PLUGIN_DIR_NAMES);
+  const rootBase = root ? basename(root) : '';
+  if (rootBase) names.add(rootBase);
+  return [...names].map((n) => join(appDir, 'plugin_data', n));
 }
 
 export function resolveAutoCompactStateDir({
@@ -27,9 +49,10 @@ export function resolveAutoCompactStateDir({
   const pd = cleanEnvPath(pluginData || env.PLUGIN_DATA);
   if (pd) return pd;
   const appDir = appDataDir || cleanEnvPath(env.ANTIGRAVITY_APP_DATA_DIR) || join(homedir(), '.gemini', 'antigravity');
-  const defaultPluginData = join(appDir, 'plugin_data', 'limit-pace');
-  if (existsSync(defaultPluginData)) return defaultPluginData;
-  const root = pluginRoot || cleanEnvPath(env.PLUGIN_ROOT) || join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace');
+  const root = pluginRoot || resolveInstalledPluginRoot(env);
+  for (const dir of candidatePluginDataDirs(appDir, root)) {
+    if (existsSync(dir)) return dir;
+  }
   return join(root, '.runtime');
 }
 
@@ -48,11 +71,11 @@ export function loadAutoCompactSettingsSync({
     candidates = [join(stateDir, 'settings.json')];
   } else {
     const appDir = appDataDir || cleanEnvPath(env.ANTIGRAVITY_APP_DATA_DIR) || join(homedir(), '.gemini', 'antigravity');
-    const root = pluginRoot || cleanEnvPath(env.PLUGIN_ROOT) || join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace');
+    const root = pluginRoot || resolveInstalledPluginRoot(env);
     candidates = [
-      join(appDir, 'plugin_data', 'limit-pace', 'settings.json'),
+      ...candidatePluginDataDirs(appDir, root).map((d) => join(d, 'settings.json')),
       join(root, '.runtime', 'settings.json'),
-      join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace', '.runtime', 'settings.json'),
+      ...PLUGIN_DIR_NAMES.map((n) => join(homedir(), '.gemini', 'config', 'plugins', n, '.runtime', 'settings.json')),
     ];
   }
 
@@ -217,12 +240,12 @@ async function resolveLsCandidates({ stateDir, pluginRoot, pluginData, appDataDi
 
   const pd = cleanEnvPath(pluginData || env.PLUGIN_DATA);
   const appDir = appDataDir || cleanEnvPath(env.ANTIGRAVITY_APP_DATA_DIR) || join(homedir(), '.gemini', 'antigravity');
-  const root = pluginRoot || cleanEnvPath(env.PLUGIN_ROOT) || join(homedir(), '.gemini', 'config', 'plugins', 'limit-pace');
+  const root = pluginRoot || resolveInstalledPluginRoot(env);
 
   const connPaths = new Set([
     join(stateDir, 'ls-conn.json'),
     join(root, '.runtime', 'ls-conn.json'),
-    join(appDir, 'plugin_data', 'limit-pace', 'ls-conn.json'),
+    ...candidatePluginDataDirs(appDir, root).map((d) => join(d, 'ls-conn.json')),
   ]);
   if (pd) connPaths.add(join(pd, 'ls-conn.json'));
 

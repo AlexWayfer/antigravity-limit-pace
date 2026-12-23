@@ -257,8 +257,8 @@ test('offline fallback resets expired 5h pool to 0% instead of dropping it, and 
     const { execFile } = await import('node:child_process');
     const { promisify } = await import('node:util');
     await mkdir(join(tmpRoot, 'hooks'), { recursive: true });
-    await cp(join(ROOT, 'plugin', 'hooks', 'save-ls.mjs'), join(tmpRoot, 'hooks', 'save-ls.mjs'));
-    const hooksCfg = JSON.parse(await readFile(join(ROOT, 'plugin', 'hooks.json'), 'utf8'));
+    await cp(join(ROOT, 'hooks', 'save-ls.mjs'), join(tmpRoot, 'hooks', 'save-ls.mjs'));
+    const hooksCfg = JSON.parse(await readFile(join(ROOT, 'hooks.json'), 'utf8'));
     const cmd = hooksCfg['limit-pace-ls'].SessionStart[0].command;
     const match = cmd.match(/^node\s+-e\s+"([\s\S]+)"$/);
     assert.ok(match, 'hooks.json command should use node -e "..."');
@@ -450,7 +450,7 @@ test('isolates parallel chats via hook stdin + explicit conversationId, and uses
   await mkdir(join(tmpBrain, convA, '.system_generated', 'logs'), { recursive: true });
   await mkdir(join(tmpBrain, convB, '.system_generated', 'logs'), { recursive: true });
   await mkdir(join(tmpRoot, 'hooks'), { recursive: true });
-  await cp(join(ROOT, 'plugin', 'hooks', 'save-ls.mjs'), join(tmpRoot, 'hooks', 'save-ls.mjs'));
+  await cp(join(ROOT, 'hooks', 'save-ls.mjs'), join(tmpRoot, 'hooks', 'save-ls.mjs'));
 
   // convA is an active 210K chat; convB was compacted to 3.8K
   await writeFile(
@@ -628,9 +628,77 @@ test('isolates parallel chats via hook stdin + explicit conversationId, and uses
   }
 });
 
-test('plugin mcp_config.json marks open_limit_pace as eager', async () => {
-  const mcpCfg = JSON.parse(await readFile(join(ROOT, 'plugin', 'mcp_config.json'), 'utf8'));
+test('root agy plugin layout passes strict manifest invariants and resolves antigravity-limit-pace install dir', async () => {
+  const { existsSync } = await import('node:fs');
+  const { cp, mkdir } = await import('node:fs/promises');
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+
+  assert.equal(existsSync(join(ROOT, 'plugin', 'plugin.json')), false, 'Legacy plugin/ subfolder must be removed');
+  for (const rel of [
+    'plugin.json',
+    'mcp_config.json',
+    'hooks.json',
+    'assets/logo.svg',
+    'dist/server.mjs',
+    'dist/app.html',
+    'hooks/save-ls.mjs',
+    'sidecars/ls_sync/sidecar.json',
+    'sidecars/ls_sync/main.mjs',
+  ]) {
+    assert.equal(existsSync(join(ROOT, rel)), true, `Expected ${rel} at repository root`);
+  }
+
+  const manifest = JSON.parse(await readFile(join(ROOT, 'plugin.json'), 'utf8'));
+  assert.equal(manifest.name, 'limit-pace');
+  assert.equal(manifest.logo, 'assets/logo.svg');
+  assert.match(String(manifest.repository || ''), /github\.com\/AlexWayfer\/antigravity-limit-pace/);
+
+  const mcpCfg = JSON.parse(await readFile(join(ROOT, 'mcp_config.json'), 'utf8'));
   assert.equal(mcpCfg.mcpServers?.['limit-pace']?.tools?.open_limit_pace?.eager, true);
+  assert.equal(
+    mcpCfg.mcpServers?.['limit-pace']?.env?.PLUGIN_ROOT,
+    undefined,
+    'mcp_config.json must not set ignored PLUGIN_ROOT env var under agy plugin validate --strict',
+  );
+  assert.equal(
+    mcpCfg.mcpServers?.['limit-pace']?.env?.PLUGIN_DATA,
+    undefined,
+    'mcp_config.json must not set ignored PLUGIN_DATA env var under agy plugin validate --strict',
+  );
+
+  // Verify hooks.json also locates hooks/save-ls.mjs when cloned as antigravity-limit-pace without PLUGIN_ROOT
+  const tmpGeminiHome = await mkdtemp(join(tmpdir(), 'limit-pace-ghome-'));
+  const otherCwd = await mkdtemp(join(tmpdir(), 'limit-pace-ghome-cwd-'));
+  const clonedDir = join(tmpGeminiHome, 'config', 'plugins', 'antigravity-limit-pace');
+  try {
+    await mkdir(join(clonedDir, 'hooks'), { recursive: true });
+    await cp(join(ROOT, 'hooks', 'save-ls.mjs'), join(clonedDir, 'hooks', 'save-ls.mjs'));
+    const hooksCfg = JSON.parse(await readFile(join(ROOT, 'hooks.json'), 'utf8'));
+    const cmd = hooksCfg['limit-pace-ls'].SessionStart[0].command;
+    const script = cmd.match(/^node\s+-e\s+"([\s\S]+)"$/)[1].replace(/\\"/g, '"');
+
+    const cleanEnv = { ...process.env, GEMINI_HOME: tmpGeminiHome };
+    delete cleanEnv.PLUGIN_ROOT;
+    delete cleanEnv.AGY_PLUGIN_ROOT;
+    delete cleanEnv.PLUGIN_DATA;
+
+    await promisify(execFile)(process.execPath, ['-e', script], {
+      cwd: otherCwd,
+      env: {
+        ...cleanEnv,
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:58888',
+        ANTIGRAVITY_CSRF_TOKEN: 'repo-name-token',
+      },
+    });
+
+    const synced = JSON.parse(await readFile(join(clonedDir, '.runtime', 'ls-conn.json'), 'utf8'));
+    assert.equal(synced.address, '127.0.0.1:58888');
+    assert.equal(synced.token, 'repo-name-token');
+  } finally {
+    await rm(tmpGeminiHome, { recursive: true, force: true }).catch(() => {});
+    await rm(otherCwd, { recursive: true, force: true }).catch(() => {});
+  }
 });
 
 test('ls_sync sidecar syncs live LS credentials on startup and hooks without LS env vars do not clobber them', async () => {
@@ -647,8 +715,8 @@ test('ls_sync sidecar syncs live LS credentials on startup and hooks without LS 
   const tmpPluginData = join(tmpAppData, 'plugin_data', 'limit-pace');
 
   // 1. Validate sidecar.json manifest (headless, restart_policy: always)
-  const sidecarJsonPath = join(ROOT, 'plugin', 'sidecars', 'ls_sync', 'sidecar.json');
-  const sidecarMainPath = join(ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs');
+  const sidecarJsonPath = join(ROOT, 'sidecars', 'ls_sync', 'sidecar.json');
+  const sidecarMainPath = join(ROOT, 'sidecars', 'ls_sync', 'main.mjs');
   const sidecarCfg = JSON.parse(await readFile(sidecarJsonPath, 'utf8'));
   assert.equal(sidecarCfg.command, 'node');
   assert.deepEqual(sidecarCfg.args, ['main.mjs']);
@@ -666,7 +734,7 @@ test('ls_sync sidecar syncs live LS credentials on startup and hooks without LS 
   await mkdir(join(tmpPluginRoot, 'sidecars', 'ls_sync'), { recursive: true });
   await mkdir(tmpPluginData, { recursive: true });
 
-  await cp(join(ROOT, 'plugin', 'hooks', 'save-ls.mjs'), join(tmpPluginRoot, 'hooks', 'save-ls.mjs'));
+  await cp(join(ROOT, 'hooks', 'save-ls.mjs'), join(tmpPluginRoot, 'hooks', 'save-ls.mjs'));
   await cp(sidecarJsonPath, join(tmpPluginRoot, 'sidecars', 'ls_sync', 'sidecar.json'));
   await cp(sidecarMainPath, join(tmpPluginRoot, 'sidecars', 'ls_sync', 'main.mjs'));
 
@@ -884,12 +952,12 @@ test('Stop hook in hooks.json returns decision:stop and auto-compacts idle conve
   const { port } = mockLs.address();
 
   try {
-    const hooksCfg = JSON.parse(await readFile(join(ROOT, 'plugin', 'hooks.json'), 'utf8'));
+    const hooksCfg = JSON.parse(await readFile(join(ROOT, 'hooks.json'), 'utf8'));
     assert.ok(Array.isArray(hooksCfg['limit-pace-ls']?.Stop), 'hooks.json must register Stop hook');
 
     const runStopHook = () =>
       new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [join(ROOT, 'plugin', 'hooks', 'save-ls.mjs')], {
+        const child = spawn(process.execPath, [join(ROOT, 'hooks', 'save-ls.mjs')], {
           env: {
             ...process.env,
             PLUGIN_ROOT: ROOT,

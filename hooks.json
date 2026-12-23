@@ -1,0 +1,37 @@
+{
+  "limit-pace-ls": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0;try{h=o.homedir()}catch(x){}var ns=['limit-pace','antigravity-limit-pace'],ds=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT];if(e.GEMINI_HOME)for(var n of ns)ds.push(p.join(e.GEMINI_HOME,'config','plugins',n));for(var n of ns)ds.push(p.join('.agents','plugins',n));if(h)for(var n of ns)ds.push(p.join(h,'.gemini','config','plugins',n));ds.push('.');for(var d of ds){if(d){var s=p.resolve(d,'hooks','save-ls.mjs');if(f.existsSync(s)){hit=1;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}')});break;}}}if(hit===0)process.stdout.write('{}')\"",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0;try{h=o.homedir()}catch(x){}var ns=['limit-pace','antigravity-limit-pace'],ds=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT];if(e.GEMINI_HOME)for(var n of ns)ds.push(p.join(e.GEMINI_HOME,'config','plugins',n));for(var n of ns)ds.push(p.join('.agents','plugins',n));if(h)for(var n of ns)ds.push(p.join(h,'.gemini','config','plugins',n));ds.push('.');for(var d of ds){if(d){var s=p.resolve(d,'hooks','save-ls.mjs');if(f.existsSync(s)){hit=1;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{}')});break;}}}if(hit===0)process.stdout.write('{}')\"",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(?:mcp|mcp_tool|call_mcp_tool)$|.*limit[-_]pace.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0;try{h=o.homedir()}catch(x){}var ns=['limit-pace','antigravity-limit-pace'],ds=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT];if(e.GEMINI_HOME)for(var n of ns)ds.push(p.join(e.GEMINI_HOME,'config','plugins',n));for(var n of ns)ds.push(p.join('.agents','plugins',n));if(h)for(var n of ns)ds.push(p.join(h,'.gemini','config','plugins',n));ds.push('.');for(var d of ds){if(d){var s=p.resolve(d,'hooks','save-ls.mjs');if(f.existsSync(s)){hit=1;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{\\\"decision\\\":\\\"allow\\\"}')});break;}}}if(hit===0)process.stdout.write('{\\\"decision\\\":\\\"allow\\\"}')\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0;try{h=o.homedir()}catch(x){}var ns=['limit-pace','antigravity-limit-pace'],ds=[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT];if(e.GEMINI_HOME)for(var n of ns)ds.push(p.join(e.GEMINI_HOME,'config','plugins',n));for(var n of ns)ds.push(p.join('.agents','plugins',n));if(h)for(var n of ns)ds.push(p.join(h,'.gemini','config','plugins',n));ds.push('.');for(var d of ds){if(d){var s=p.resolve(d,'hooks','save-ls.mjs');if(f.existsSync(s)){hit=1;import(u.pathToFileURL(s).href).catch(function(){process.stdout.write('{\\\"decision\\\":\\\"stop\\\"}')});break;}}}if(hit===0)process.stdout.write('{\\\"decision\\\":\\\"stop\\\"}')\"",
+        "timeout": 5
+      }
+    ]
+  }
+}

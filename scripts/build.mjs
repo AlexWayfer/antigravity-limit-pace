@@ -43,7 +43,7 @@ await esbuild.build({
 await esbuild.build({
   entryPoints: [join(ROOT, 'src', 'save-ls.mjs')],
   bundle: true,
-  outfile: join(ROOT, 'plugin', 'hooks', 'save-ls.mjs'),
+  outfile: join(ROOT, 'hooks', 'save-ls.mjs'),
   format: 'esm',
   platform: 'node',
   target: ['node22'],
@@ -52,10 +52,10 @@ await esbuild.build({
 await esbuild.build({
   entryPoints: [join(ROOT, 'src', 'ls-sync.mjs')],
   bundle: true,
-  outfile: join(ROOT, 'plugin', 'sidecars', 'ls_sync', 'main.mjs'),
+  outfile: join(ROOT, 'sidecars', 'ls_sync', 'main.mjs'),
   format: 'esm',
   platform: 'node',
   target: ['node22'],
 });
 
-console.log('Built dist/app.html, dist/server.mjs, plugin/hooks/save-ls.mjs, and plugin/sidecars/ls_sync/main.mjs successfully.');
+console.log('Built dist/app.html, dist/server.mjs, hooks/save-ls.mjs, and sidecars/ls_sync/main.mjs successfully.');
